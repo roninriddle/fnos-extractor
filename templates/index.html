@@ -4,6 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>FNOS 批量文件处理工具</title>
+    {% if gateway_mode %}
+    <link rel="icon" href="{{ url_for('static', filename='images/fnos-extractor.png', v=app_version) }}">
+    {% endif %}
     <style>
         * {
             margin: 0;
@@ -16,9 +19,9 @@
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
             min-height: 100vh;
             display: flex;
-            align-items: center;
+            align-items: flex-start;
             justify-content: center;
-            padding: 20px;
+            padding: clamp(8px, 2vw, 20px);
             transition: padding-right 0.25s ease;
         }
 
@@ -39,13 +42,13 @@
         .header {
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
             color: white;
-            padding: 30px;
+            padding: 18px clamp(12px, 2vw, 26px);
             text-align: center;
             position: relative;
         }
 
         .header h1 {
-            font-size: 32px;
+            font-size: clamp(20px, 3.2vw, 27px);
             margin-bottom: 8px;
         }
 
@@ -67,7 +70,7 @@
         }
 
         .content {
-            padding: 30px;
+            padding: clamp(12px, 2vw, 22px);
         }
 
         .page-footer {
@@ -230,12 +233,12 @@
         .archive-list {
             border: 1px solid #e0e0e0;
             border-radius: 6px;
-            max-height: 400px;
+            max-height: clamp(230px, 57vh, 560px);
             overflow-y: auto;
         }
 
         .archive-item {
-            padding: 12px;
+            padding: 8px 10px;
             border-bottom: 1px solid #f0f0f0;
             display: flex;
             align-items: center;
@@ -254,22 +257,43 @@
         .checkbox {
             width: 18px;
             height: 18px;
+            flex-shrink: 0;
             cursor: pointer;
         }
 
         .archive-info {
             flex: 1;
+            min-width: 0;
         }
 
         .archive-name {
             font-weight: 500;
             color: #333;
-            margin-bottom: 4px;
+            overflow-wrap: anywhere;
         }
 
         .archive-meta {
             font-size: 12px;
-            color: #999;
+            color: #64748b;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .entry-size {
+            color: #475569;
+            font-size: 12px;
+            font-variant-numeric: tabular-nums;
+            min-width: 72px;
+            text-align: right;
+            white-space: nowrap;
+        }
+
+        .entry-badges {
+            display: flex;
+            gap: 4px;
+            flex-wrap: wrap;
+            justify-content: flex-end;
         }
 
         .badge {
@@ -296,21 +320,21 @@
 
         .status-grid {
             display: grid;
-            grid-template-columns: repeat(3, 1fr);
-            gap: 15px;
-            margin-bottom: 20px;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 8px;
+            margin-bottom: 12px;
         }
 
         .status-card {
             background: #f9f9f9;
-            padding: 15px;
+            padding: 8px;
             border-radius: 6px;
             border-left: 4px solid #667eea;
             text-align: center;
         }
 
         .status-card h3 {
-            font-size: 28px;
+            font-size: 21px;
             font-weight: 700;
             color: #667eea;
             margin-bottom: 5px;
@@ -524,7 +548,10 @@
             background-color: rgba(0, 0, 0, 0.4);
         }
 
+        body:has(.modal.active) { overflow: hidden; }
+
         .modal.active {
+            padding: clamp(6px, 2vmin, 16px);
             display: flex;
             align-items: center;
             justify-content: center;
@@ -533,11 +560,14 @@
         .modal-content {
             background-color: white;
             border-radius: 12px;
-            padding: 30px;
-            max-width: 600px;
-            width: 90%;
-            max-height: 80vh;
-            overflow-y: auto;
+            --inset: clamp(12px, 3vmin, 22px);
+            padding: var(--inset);
+            width: min(620px, 100%);
+            max-height: 100%;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            overflow-wrap: anywhere;
             box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
         }
 
@@ -545,14 +575,20 @@
             font-size: 20px;
             font-weight: 600;
             color: #333;
-            margin-bottom: 20px;
+            margin-bottom: 10px;
+            flex: none;
             display: flex;
             align-items: center;
             justify-content: space-between;
         }
 
         .modal-close {
-            font-size: 24px;
+            width: 32px;
+            height: 32px;
+            flex: none;
+            padding: 0;
+            background: transparent;
+            font-size: 20px;
             cursor: pointer;
             color: #999;
         }
@@ -562,18 +598,37 @@
         }
 
         .modal-body {
-            margin-bottom: 20px;
+            min-height: 0;
+            overflow: auto;
+            overscroll-behavior: contain;
+            padding: 4px;
+            line-height: 1.5;
         }
         
+        #deleteQuestion {
+            flex: none;
+            padding: 8px;
+            border-radius: 6px;
+            background: #fff3cd;
+            color: #764d00;
+            font-size: 13px;
+        }
+
         .completion-summary {
             background: #f9f9f9;
             padding: 15px;
             border-radius: 8px;
             margin: 15px 0;
-            max-height: 300px;
-            overflow-y: auto;
+            overflow-wrap: anywhere;
         }
-        
+
+        #logSnapshot {
+            white-space: pre-wrap;
+            font: 12px/1.6 monospace;
+            background: #f8fafc;
+            padding: 12px;
+        }
+
         .summary-section {
             margin-bottom: 15px;
         }
@@ -604,20 +659,33 @@
         }
 
         .modal-footer {
+            flex: none;
+            padding-top: 10px;
+            margin-top: 8px;
+            border-top: 1px solid #e5e7eb;
             display: flex;
             gap: 10px;
             justify-content: flex-end;
         }
 
+        #pwd-tab .modal-body {
+            display: flex;
+            flex-direction: column;
+        }
+
+        #pwd-tab .modal-body > :not(textarea) { flex: none; }
+
         textarea {
             width: 100%;
-            min-height: 300px;
+            height: clamp(90px, 42vh, 360px);
+            min-height: 64px;
+            line-height: 1.5;
             padding: 12px;
             border: 1px solid #e0e0e0;
             border-radius: 6px;
             font-family: 'Courier New', monospace;
             font-size: 12px;
-            resize: vertical;
+            resize: none;
         }
 
         textarea:focus {
@@ -627,14 +695,17 @@
         }
 
         .tabs {
-            display: flex;
-            gap: 10px;
-            margin-bottom: 20px;
+            flex: none;
+            display: grid;
+            grid-template-columns: 1.35fr 1.15fr repeat(3, 1fr);
+            gap: 2px;
+            margin-bottom: 10px;
             border-bottom: 2px solid #f0f0f0;
         }
 
         .tab-btn {
-            padding: 10px 15px;
+            padding: 8px 2px;
+            white-space: nowrap;
             background: none;
             border: none;
             cursor: pointer;
@@ -654,7 +725,9 @@
         }
 
         .tab-content.active {
-            display: block;
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
         }
 
         .cache-item {
@@ -693,6 +766,46 @@
         .subdir-item:last-child {
             border-bottom: none;
         }
+
+        .result-heading {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+
+        .result-heading .section-title { margin-bottom: 0; }
+        .result-meta { color: #475569; font-size: 12px; }
+        #subdirList { max-height: clamp(115px, 25vh, 300px); padding: 0; }
+
+        .folder-row { display:flex; align-items:center; padding-left:10px; border-bottom:1px solid #eef0f5; }
+        .folder-row:has(:checked), .folder-row:has(:checked) .folder-open { background:#eef2ff; }
+        .folder-row .folder-open { flex:1; min-width:0; border:0; }
+        #folderSelection { display:flex; align-items:center; gap:8px; padding:6px 10px; font-size:13px; }
+        #renameRows { max-height:280px; overflow:auto; }
+        .rename-pair { display:grid; grid-template-columns:1fr auto 1fr; gap:8px; padding:6px 0; border-top:1px solid #e2e8f0; }
+        .rename-pair strong { color:#4338ca; }
+        #renameApply:disabled { opacity:.55; cursor:default; }
+        .folder-open {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            width: 100%;
+            border-radius: 0;
+            border-bottom: 1px solid #eef0f5;
+            background: #fff;
+            color: #24324b;
+            padding: 8px 10px;
+            text-align: left;
+        }
+
+        .folder-open:hover { background: #f4f6ff; }
+        .folder-open:last-child { border-bottom: 0; }
+        .folder-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+        #scanParentButton { width: auto; padding: 5px 8px; }
+        #authorizedNasFolders { min-width: 0; max-width: 100%; }
 
         .directory-selector {
             margin-top: 12px;
@@ -931,39 +1044,105 @@
 
         @media (max-width: 600px) {
             .status-grid {
-                grid-template-columns: 1fr;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
             }
+
+            .header { text-align: left; padding-right: 72px; }
+            .version-badge { top: 10px; right: 8px; padding: 4px 6px; font-size: 10px; }
+            .archive-item { flex-wrap: wrap; gap: 6px; }
+            .entry-badges { margin-left: 24px; justify-content: flex-start; }
 
             .input-group {
                 flex-direction: column;
             }
 
-	            .rename-grid {
+            .rename-grid {
                 grid-template-columns: 1fr;
-            }
-
-            .workflow-tabs {
-                flex-direction: column;
             }
 
             button {
                 width: 100%;
             }
 
-            .modal-content {
-                width: 95%;
-                padding: 20px;
-            }
+            .modal-footer button, #dir-tab button, .debug-panel-close { width: auto; }
+            .modal-footer button { flex: 1; padding-inline: 6px; }
+            .directory-selector-toolbar { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+            .directory-selected-summary { grid-column: 1 / -1; margin-left: 0; }
+            .directory-selector-toolbar button, .workflow-tab-btn { padding: 9px 4px; }
+            .workflow-tabs { flex-direction: row; gap: 6px; }
+            .workflow-tab-btn { flex: 1; justify-content: center; }
+            .workflow-card { padding: 10px; }
+            .folder-open { flex-wrap: wrap; gap: 4px; }
+            .folder-name { flex-basis: 100%; text-align: left; }
+            .folder-open .entry-size { text-align: left; }
+            .archive-info { flex-basis: 48%; }
+            .controls button { width: auto; flex: 1 1 auto; padding-inline: 10px; }
+            .input-group:has(#scanPath) { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); }
+            #scanPath { grid-column: 1 / -1; }
+            #extractSection label:has(input[type="radio"]) { display: block; margin-bottom: 6px; }
 
             .page-footer {
                 padding: 16px 20px 22px;
             }
         }
 
-        @media (max-width: 1280px) {
-            body.debug-panel-open {
-                padding-right: 20px;
-            }
+        input, select { min-width: 0; max-width: 100%; }
+        .rename-field :is(input, select) { width: 100%; }
+        .extension-chip, .task-log, .progress-detail, #nasFolderStatus,
+        .directory-tree-status, .directory-selected-summary { overflow-wrap: anywhere; }
+        .extension-chip { max-width: 100%; }
+        .task-log, #renameRows, .directory-tree { max-height: min(320px, 42vh); }
+        .modal-footer button { padding-block: 10px; }
+        .modal-body :is(p, span) { line-height: 1.5; }
+        .modal-body .setting-note { color: #52617a; }
+        .setting-row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+        .setting-row label { flex: 1 1 140px; color: #475569; font-size: 14px; }
+        .setting-row input { flex: 0 0 80px; }
+        .setting-note { font-size: 12px; margin-top: 4px; }
+        #dir-tab button { overflow-wrap: anywhere; }
+        #dir-tab #customDir { width: 0; }
+        #cacheList { max-height: none; overflow: visible; }
+
+        @media (max-width: 980px) {
+            body.debug-panel-open { padding: clamp(8px, 2vw, 20px) clamp(8px, 2vw, 20px) calc(33vh + 12px); }
+            html:has(body.debug-panel-open) { scroll-padding-bottom: 34vh; }
+            .debug-panel { top: auto; bottom: 0; width: 100%; height: 33vh; }
+            .debug-panel-header { padding: 8px 12px; }
+        }
+
+        @media (max-width: 500px) {
+            .tab-icon { display: none; }
+            .tab-btn { font-size: 12px; }
+            .modal-header { font-size: 17px; }
+            .setting-row { column-gap: 6px; }
+            .setting-row label { flex-basis: 120px; }
+            .modal-body button { padding: 8px 12px; }
+        }
+
+        @media (max-height: 620px) {
+            .header { padding-block: 10px; }
+            .header h1 { margin-bottom: 3px; font-size: 20px; }
+            .header img { width: 28px; height: 28px; }
+            .header p { font-size: 12px; }
+            .section { margin-bottom: 16px; }
+            .input-group, .controls { gap: 6px; }
+            .input-group { margin-bottom: 8px; }
+            .input-group :is(button, input, select), .directory-selector-toolbar button { padding: 8px 12px; }
+            .modal-header, .tabs { margin-bottom: 5px; }
+            .modal-footer { padding-top: 6px; margin-top: 4px; }
+            .modal-footer button, .tab-btn { padding-block: 7px; }
+            .modal-header { font-size: 17px; }
+            .archive-list { max-height: 45vh; }
+        }
+
+        @media (max-height: 400px) {
+            .modal-content { padding: 8px 10px; }
+            .modal-body .completion-summary { margin: 0; padding: 6px; }
+            .modal-header { margin-bottom: 0; }
+            .tab-btn { padding-block: 4px; }
+            #pwd-tab .modal-body { gap: 4px; }
+            #pwd-tab .modal-body :is(h3, p) { margin: 0 !important; }
+            .header p { display: none; }
         }
     </style>
 </head>
@@ -971,7 +1150,7 @@
     <div class="container">
         <div class="header">
             <div class="version-badge">v{{ app_version }}</div>
-            <h1>📦 FNOS 批量文件处理</h1>
+            <h1>{% if native_fnos %}<img alt="" width="36" height="36" style="vertical-align:middle" src="{{ url_for('static', filename='images/fnos-extractor.png', v=app_version) }}">{% else %}📦{% endif %} FNOS 批量文件处理</h1>
             <p>智能扫描 • 批量重命名 • 多卷支持 • 批量解压</p>
         </div>
 
@@ -984,6 +1163,15 @@
                     <button class="btn-primary" onclick="scanDirectory()">🔍 扫描</button>
                     <button class="btn-secondary" onclick="openSettingsModal()">⚙️ 设置</button>
                 </div>
+                {% if native_fnos %}
+                <div class="input-group">
+                    <button class="btn-primary" id="pickNasFolder">选择飞牛目录</button>
+                    <select id="authorizedNasFolders" aria-label="已授权目录">
+                        <option value="">已授权目录</option>
+                    </select>
+                </div>
+                <small id="nasFolderStatus" role="status"></small>
+                {% endif %}
                 <div style="margin-top: 12px;">
                     <label style="display: flex; align-items: center; cursor: pointer;">
                         <input type="checkbox" id="includeSubdirs" checked style="margin-right: 8px; cursor: pointer;">
@@ -1003,7 +1191,7 @@
                 <div style="margin-top: 8px;">
                     <label style="display: flex; align-items: center; cursor: pointer;">
                         <input type="checkbox" id="debugMode" style="margin-right: 8px; cursor: pointer;" onchange="toggleDebugMode()">
-                        <span>🐞 调试模式（开启后右侧显示实时日志）</span>
+                        <span>🐞 调试模式（显示实时日志）</span>
                     </label>
                 </div>
                 <small id="scanModeHint" style="color: #999;">将扫描该目录下所有 .7z, .rar, .zip 等压缩文件</small>
@@ -1044,16 +1232,20 @@
 
             <!-- 子目录信息 -->
             <div class="section" id="subdirSection" style="display: none;">
-                <div class="section-title">子目录检测</div>
-                <p style="margin-bottom: 10px; color: #999; font-size: 12px;">
-                    发现 <strong id="subdirCountText">0</strong> 个命中的子目录
-                </p>
+                <div class="result-heading">
+                    <div class="section-title">文件夹 <span class="result-meta" id="subdirCountText"></span></div>
+                    <button type="button" class="btn-secondary" id="scanParentButton" hidden>↑ 上一级</button>
+                </div>
+                <label id="folderSelection"><input type="checkbox" class="checkbox" id="allFolders" onchange="selectFolders(this.checked)">全选文件夹 <span id="folderSummary" class="result-meta"></span></label>
                 <div class="subdir-list" id="subdirList"></div>
             </div>
 
             <!-- 文件列表 -->
             <div class="section" id="listSection" style="display: none;">
-                <div class="section-title" id="listTitle">压缩包列表</div>
+                <div class="result-heading">
+                    <div class="section-title" id="listTitle">压缩包列表</div>
+                    <span class="result-meta" id="fileListSize"></span>
+                </div>
                 <div class="extension-picker" id="extensionPicker" style="display: none;">
                     <div class="extension-picker-header">
                         <div class="extension-picker-title">按扩展名选择文件</div>
@@ -1063,8 +1255,8 @@
                 </div>
                 <div id="archiveList" class="archive-list"></div>
                 <div class="controls">
-                    <button class="btn-secondary" onclick="selectAll()">✓ 全选</button>
-                    <button class="btn-secondary" onclick="deselectAll()">✗ 取消选择</button>
+                    <button class="btn-secondary" onclick="selectAll()">✓ 全选文件</button>
+                    <button class="btn-secondary" onclick="deselectAll()">✗ 取消选择文件</button>
                     <button class="btn-secondary" id="selectEncryptedBtn" onclick="selectEncrypted()">🔐 仅选密码</button>
                 </div>
             </div>
@@ -1115,20 +1307,19 @@
                                 <div id="renameScopeGroup" class="full-width rename-field" style="display: none;">
                                     <label>替换范围</label>
                                     <select id="renameReplaceScope" onchange="updateRenamePreview()">
-                                        <option value="base_name">仅文件名</option>
-                                        <option value="full_name">整个文件名</option>
+                                        <option value="base_name">名称（文件不含扩展名）</option>
+                                        <option value="full_name">完整名称</option>
                                         <option value="extension">仅扩展名</option>
                                     </select>
                                 </div>
                             </div>
                             <div class="rename-preview">
                                 <div class="rename-preview-title">实时预览</div>
-                                <div class="rename-preview-row" id="renamePreviewHint">将使用当前选中文件中的第一个文件作为示例</div>
-                                <div class="rename-preview-row"><strong>原文件名：</strong><span id="renamePreviewSource">未选择文件</span></div>
-                                <div class="rename-preview-row"><strong>预览结果：</strong><span id="renamePreviewTarget">未选择文件</span></div>
+                                <div class="rename-preview-row" id="renamePreviewHint" aria-live="polite">请选择文件或文件夹</div>
+                                <div id="renameRows"></div>
                             </div>
-                            <button class="btn-primary" onclick="batchRename()" style="width: 100%; margin-top: 14px;">
-                                ✏️ 对选中文件执行批量重命名
+                            <button id="renameApply" disabled class="btn-primary" onclick="batchRename()" style="width: 100%; margin-top: 14px;">
+                                ✏️ 执行批量重命名
                             </button>
                         </div>
                     </div>
@@ -1196,7 +1387,13 @@
 
             <!-- 空状态 -->
             <div class="empty-state" id="emptyState">
+                {% if native_fnos %}
+                <p>点「选择飞牛目录」授权已有文件夹，选好后可直接扫描。</p>
+                {% elif gateway_mode %}
+                <p>将文件放入飞牛文件管理中的「fnos-extractor / archives」，然后点击「扫描」。</p>
+                {% else %}
                 <p>👈 输入目录路径并点击"扫描"开始</p>
+                {% endif %}
             </div>
         </div>
 
@@ -1226,15 +1423,15 @@
         <div class="modal-content">
             <div class="modal-header">
                 ⚙️ 高级设置
-                <span class="modal-close" onclick="closeSettingsModal()">✕</span>
+                <button type="button" class="modal-close" aria-label="关闭" onclick="closeSettingsModal()">✕</button>
             </div>
             
             <div class="tabs">
-                <button class="tab-btn active" onclick="switchTab('dir-tab')">📁 目录管理</button>
-                <button class="tab-btn" onclick="switchTab('pwd-tab')">🔐 密码本</button>
-                <button class="tab-btn" onclick="switchTab('concurrent-tab')">⚡ 并发</button>
-                <button class="tab-btn" onclick="switchTab('timeout-tab')">⏱️ 超时</button>
-                <button class="tab-btn" onclick="switchTab('cache-tab')">💾 缓存</button>
+                <button class="tab-btn active" onclick="switchTab('dir-tab', this)"><span class="tab-icon">📁 </span>目录管理</button>
+                <button class="tab-btn" onclick="switchTab('pwd-tab', this)"><span class="tab-icon">🔐 </span>密码本</button>
+                <button class="tab-btn" onclick="switchTab('concurrent-tab', this)"><span class="tab-icon">⚡ </span>并发</button>
+                <button class="tab-btn" onclick="switchTab('timeout-tab', this)"><span class="tab-icon">⏱️ </span>超时</button>
+                <button class="tab-btn" onclick="switchTab('cache-tab', this)"><span class="tab-icon">💾 </span>缓存</button>
             </div>
 
             <!-- 目录管理标签 -->
@@ -1270,7 +1467,7 @@
                     </h3>
                     <textarea id="passwordsTextarea" placeholder="每行一个密码..."></textarea>
                     <p style="margin-top: 10px; font-size: 12px; color: #999;">
-                        💡 提示: 每行一个密码，支持中文密码，建议使用 UTF-8 编码保存
+                        每行一个密码，支持中文。保存会替换整个密码本。
                     </p>
                 </div>
                 <div class="modal-footer">
@@ -1283,8 +1480,8 @@
             <div id="concurrent-tab" class="tab-content">
                 <div class="modal-body">
                     <h3 style="margin-bottom: 20px; color: #333; font-size: 14px;">⚡ 并发解压数量</h3>
-                    <div style="display: flex; align-items: center; gap: 15px;">
-                        <label style="font-size: 14px; color: #555; min-width: 150px;">
+                    <div class="setting-row">
+                        <label>
                             同时解压文件数:
                         </label>
                         <input type="number" id="concurrentInput" min="1" max="32" value="1"
@@ -1312,75 +1509,75 @@
                     <div style="display: flex; flex-direction: column; gap: 20px;">
                         <!-- 密码尝试超时 -->
                         <div>
-                            <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 5px;">
-                                <label style="font-size: 14px; color: #555; min-width: 180px;">
+                            <div class="setting-row">
+                                <label>
                                     🔑 密码尝试超时:
                                 </label>
                                 <input type="number" id="passwordTimeoutInput" min="1" max="300" value="15" 
                                        style="width: 80px; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                                 <span style="font-size: 12px; color: #999;">秒</span>
                             </div>
-                            <p style="font-size: 12px; color: #999; margin-left: 195px;">
+                            <p class="setting-note">
                                 每个密码尝试的超时时间。<strong>重要：</strong>如果文件较大或系统较慢，设置过短可能导致正确密码也被判定为失败。建议大文件使用 20-30 秒。
                             </p>
                         </div>
 
                         <!-- 总解压超时 -->
                         <div>
-                            <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 5px;">
-                                <label style="font-size: 14px; color: #555; min-width: 180px;">
+                            <div class="setting-row">
+                                <label>
                                     📦 单文件解压超时:
                                 </label>
                                 <input type="number" id="extractionTimeoutInput" min="10" max="3600" value="300" 
                                        style="width: 80px; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                                 <span style="font-size: 12px; color: #999;">秒</span>
                             </div>
-                            <p style="font-size: 12px; color: #999; margin-left: 195px;">
+                            <p class="setting-note">
                                 单个文件完整解压的最大允许时间。超大文件（>10GB）建议设置 600 秒以上。
                             </p>
                         </div>
 
                         <!-- 7z 加密检测超时 -->
                         <div>
-                            <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 5px;">
-                                <label style="font-size: 14px; color: #555; min-width: 180px;">
+                            <div class="setting-row">
+                                <label>
                                     🔍 7z 加密检测超时:
                                 </label>
                                 <input type="number" id="detection7zTimeoutInput" min="1" max="60" value="3" 
                                        style="width: 80px; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                                 <span style="font-size: 12px; color: #999;">秒</span>
                             </div>
-                            <p style="font-size: 12px; color: #999; margin-left: 195px;">
+                            <p class="setting-note">
                                 检测 7z 文件是否加密的超时时间。通常 3 秒足够，大文件可适当增加到 5-10 秒。
                             </p>
                         </div>
 
                         <!-- ZIP 加密检测超时 -->
                         <div>
-                            <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 5px;">
-                                <label style="font-size: 14px; color: #555; min-width: 180px;">
+                            <div class="setting-row">
+                                <label>
                                     🔍 ZIP 加密检测超时:
                                 </label>
                                 <input type="number" id="detectionZipTimeoutInput" min="1" max="60" value="10" 
                                        style="width: 80px; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                                 <span style="font-size: 12px; color: #999;">秒</span>
                             </div>
-                            <p style="font-size: 12px; color: #999; margin-left: 195px;">
+                            <p class="setting-note">
                                 检测 ZIP 文件是否加密的超时时间。建议 5-10 秒。
                             </p>
                         </div>
 
                         <!-- RAR 加密检测超时 -->
                         <div>
-                            <div style="display: flex; align-items: center; gap: 15px; margin-bottom: 5px;">
-                                <label style="font-size: 14px; color: #555; min-width: 180px;">
+                            <div class="setting-row">
+                                <label>
                                     🔍 RAR 加密检测超时:
                                 </label>
                                 <input type="number" id="detectionRarTimeoutInput" min="1" max="60" value="10" 
                                        style="width: 80px; padding: 8px; border: 1px solid #ddd; border-radius: 4px;">
                                 <span style="font-size: 12px; color: #999;">秒</span>
                             </div>
-                            <p style="font-size: 12px; color: #999; margin-left: 195px;">
+                            <p class="setting-note">
                                 检测 RAR 文件是否加密的超时时间。建议 5-10 秒。
                             </p>
                         </div>
@@ -1407,7 +1604,7 @@
                     <h3 style="margin-bottom: 10px; color: #333; font-size: 14px;">
                         成功密码缓存 (<span id="cacheCountText">0</span> 个)
                     </h3>
-                    <div id="cacheList" class="subdir-list" style="max-height: 400px;">
+                    <div id="cacheList" class="subdir-list">
                         <p style="text-align: center; color: #999; padding: 20px;">加载中...</p>
                     </div>
                     <p style="margin-top: 10px; font-size: 12px; color: #999;">
@@ -1422,19 +1619,32 @@
         </div>
     </div>
 
+    <div id="logModal" class="modal" role="dialog" aria-modal="true" aria-label="任务日志">
+        <div class="modal-content">
+            <div class="modal-header">
+                任务日志
+                <button type="button" class="modal-close" aria-label="关闭" onclick="closeLogs()">✕</button>
+            </div>
+            <pre id="logSnapshot" class="modal-body" tabindex="0"></pre>
+            <div class="modal-footer">
+                <button class="btn-secondary" onclick="downloadLogs()">下载日志</button>
+                <button class="btn-primary" onclick="closeLogs()">关闭</button>
+            </div>
+        </div>
+    </div>
+
     <!-- 完成通知模态框 -->
     <div id="completionModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
                 <span id="completionTitle">✅ 解压完成</span>
-                <span class="modal-close" onclick="closeCompletionModal()">✕</span>
+                <button type="button" class="modal-close" aria-label="关闭" onclick="closeCompletionModal()">✕</button>
             </div>
             <div class="modal-body">
                 <div id="completionSummary" class="completion-summary"></div>
-                <div id="deleteQuestion" style="margin-top: 15px; padding: 15px; background: #fff3cd; border-radius: 6px; border: 1px solid #ffc107;">
-                    <strong>🗑️ 是否删除成功解压的压缩包？</strong>
-                    <p style="margin: 8px 0 0 0; font-size: 13px; color: #856404;">删除后无法恢复，请谨慎操作</p>
-                </div>
+            </div>
+            <div id="deleteQuestion">
+                删除成功解压的压缩包后无法恢复，请谨慎操作。
             </div>
             <div class="modal-footer">
                 <button class="btn-primary" onclick="confirmDeleteArchives()">🗑️ 删除压缩包</button>
@@ -1488,8 +1698,15 @@
         let concurrentSaveTimer = null;
         let lastAppliedConcurrent = null;
 
-        const DEFAULT_MOUNT_PATH = '{{ default_mount_path }}';
-        const DEFAULT_EXTRACT_PATH = '{{ default_extract_path }}';
+        const DEFAULT_MOUNT_PATH = {{ default_mount_path | tojson }};
+        const DEFAULT_EXTRACT_PATH = {{ default_extract_path | tojson }};
+        const API_BASE = {{ url_for('index') | tojson }};
+
+        function fetchApi(path, options = {}) {
+            const headers = new Headers(options.headers);
+            headers.set('X-FNOS-Extractor-Request', '1');
+            return fetch(API_BASE + path, { ...options, headers });
+        }
 
         const STORAGE_KEYS = {
             scanPath: 'fnos.scanPath',
@@ -1717,7 +1934,7 @@
         }
 
         async function requestDirectoryChildren(path) {
-            const response = await fetch('/api/directories', {
+            const response = await fetchApi('api/directories', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ path })
@@ -1957,76 +2174,85 @@
             document.getElementById('renameScopeGroup').style.display = isReplace ? '' : 'none';
         }
 
-        function splitFileNamePartsForPreview(fileName) {
-            const name = fileName || '';
-            const dotIndex = name.startsWith('.') ? name.indexOf('.', 1) : name.indexOf('.');
-            if (dotIndex === -1) {
-                return { baseName: name, extension: '' };
-            }
-            return {
-                baseName: name.slice(0, dotIndex),
-                extension: name.slice(dotIndex)
-            };
-        }
+        let previewTimer, readyRename, previewGeneration = 0;
 
-        function buildRenamePreviewName(fileName) {
-            const { baseName, extension } = splitFileNamePartsForPreview(fileName);
+        function renamePayload() {
             const mode = document.getElementById('renameMode').value;
+            const options = {};
 
             if (mode === 'add') {
-                const addText = document.getElementById('renameAddText').value || '';
-                const position = document.getElementById('renamePosition').value;
-
-                if (position === 'prefix') {
-                    return `${addText}${baseName}${extension}`;
+                options.add_text = document.getElementById('renameAddText').value;
+                options.position = document.getElementById('renamePosition').value;
+                if (options.position === 'index') {
+                    options.insert_index = parseInt(document.getElementById('renameInsertIndex').value || '1', 10);
                 }
-
-                if (position === 'index') {
-                    const rawIndex = parseInt(document.getElementById('renameInsertIndex').value || '1', 10);
-                    const insertIndex = Math.max(1, Math.min(Number.isNaN(rawIndex) ? 1 : rawIndex, baseName.length + 1));
-                    const insertAt = insertIndex - 1;
-                    return `${baseName.slice(0, insertAt)}${addText}${baseName.slice(insertAt)}${extension}`;
-                }
-
-                return `${baseName}${addText}${extension}`;
+            } else {
+                options.find_text = document.getElementById('renameFindText').value;
+                options.replace_text = document.getElementById('renameReplaceText').value;
+                options.replace_scope = document.getElementById('renameReplaceScope').value;
             }
 
-            const findText = document.getElementById('renameFindText').value || '';
-            const replaceText = document.getElementById('renameReplaceText').value || '';
-            const replaceScope = document.getElementById('renameReplaceScope').value;
+            return {mode, options, files: getSelectedItems().map(item => item.path),
+                folders: Array.from(document.querySelectorAll('.folder-checkbox:checked'), cb => cb.value)};
+        }
 
-            if (!findText) {
-                return fileName;
-            }
-
-            if (replaceScope === 'extension') {
-                return `${baseName}${extension.replace(findText, replaceText)}`;
-            }
-
-            if (replaceScope === 'full_name') {
-                return fileName.replace(findText, replaceText);
-            }
-
-            return `${baseName.replace(findText, replaceText)}${extension}`;
+        async function requestRename(payload) {
+            const response = await fetchApi('api/rename', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify(payload)
+            });
+            const data = await response.json();
+            if (!response.ok || data.error) throw new Error(data.error || '重命名请求失败');
+            return data;
         }
 
         function updateRenamePreview() {
-            const selectedItems = getSelectedItems();
-            const sampleItem = selectedItems[0];
+            clearTimeout(previewTimer);
+            const generation = ++previewGeneration;
+            readyRename = null;
             const hint = document.getElementById('renamePreviewHint');
-            const source = document.getElementById('renamePreviewSource');
-            const target = document.getElementById('renamePreviewTarget');
-
-            if (!sampleItem) {
-                hint.textContent = '将使用当前选中文件中的第一个文件作为示例';
-                source.textContent = '未选择文件';
-                target.textContent = '未选择文件';
+            const list = document.getElementById('renameRows');
+            const apply = document.getElementById('renameApply');
+            apply.disabled = true;
+            list.replaceChildren();
+            const payload = renamePayload();
+            const {files, folders, mode, options} = payload;
+            if (!files.length && !folders.length) {
+                hint.textContent = '请选择文件或文件夹';
                 return;
             }
-
-            hint.textContent = `示例基于当前已选的第一个文件，共选中 ${selectedItems.length} 个文件`;
-            source.textContent = sampleItem.name;
-            target.textContent = buildRenamePreviewName(sampleItem.name);
+            const summary = `${folders.length} 个文件夹、${files.length} 个文件`;
+            if (!(mode === 'add' ? options.add_text : options.find_text)) {
+                hint.textContent = `${summary} · 请输入${mode === 'add' ? '增加的内容' : '要替换的内容'}`;
+                return;
+            }
+            hint.textContent = '正在检查名称和权限…';
+            if (!document.getElementById('renamePane').classList.contains('active')) return;
+            previewTimer = setTimeout(async () => {
+                try {
+                    const data = await requestRename({...payload, preview:true});
+                    if (generation !== previewGeneration) return;
+                    hint.textContent = `${summary} · 将修改 ${data.count} 项` +
+                        (folders.length && options.replace_scope === 'extension' ? ' · 仅扩展名不影响文件夹' : '');
+                    for (const row of data.preview) {
+                        const pair = document.createElement('div');
+                        pair.className = 'rename-preview-row rename-pair';
+                        pair.title = row.old_path + ' → ' + row.new_path;
+                        const before = document.createElement('span');
+                        before.textContent = (row.folder ? '📁 ' : '📄 ') + row.old_name;
+                        const after = document.createElement(row.changed ? 'strong' : 'span');
+                        after.textContent = row.changed ? row.new_name : '名称不变';
+                        pair.append(before, '→', after);
+                        list.append(pair);
+                    }
+                    if (data.count) {
+                        readyRename = {payload, count:data.count};
+                        apply.disabled = false;
+                    }
+                } catch (error) {
+                    if (generation === previewGeneration) hint.textContent = error.message;
+                }
+            }, 250);
         }
 
         function switchWorkflowPanel(panel) {
@@ -2037,6 +2263,7 @@
             const paneId = panel === 'extract' ? 'extractPane' : 'renamePane';
             document.getElementById(buttonId).classList.add('active');
             document.getElementById(paneId).classList.add('active');
+            updateRenamePreview();
         }
 
         function updateWorkflowSection() {
@@ -2160,14 +2387,14 @@
             restorePageAfterCompletion(true);
         }
 
-        function switchTab(tabName) {
+        function switchTab(tabName, button) {
             // 隐藏所有内容
             document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
             document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
             
             // 显示选中的标签
             document.getElementById(tabName).classList.add('active');
-            event.target.classList.add('active');
+            button.classList.add('active');
         }
 
         // ===== 目录管理 =====
@@ -2183,10 +2410,10 @@
         // ===== 密码本管理 =====
         async function loadPasswordsForEdit() {
             try {
-                const response = await fetch('/api/passwords');
+                const response = await fetchApi('api/passwords');
                 const data = await response.json();
                 document.getElementById('passwordsTextarea').value = '';
-                document.getElementById('passwordsTextarea').placeholder = '出于安全原因不回显现有密码。输入完整的新词典后保存。';
+                document.getElementById('passwordsTextarea').placeholder = '已有密码不回显。请输入完整的新密码本。';
                 document.getElementById('pwdCountText').textContent = data.count;
             } catch (e) {
                 alert('加载密码本失败: ' + e.message);
@@ -2198,7 +2425,7 @@
             const passwords = passwordText.split('\n').filter(p => p.trim());
             
             try {
-                const response = await fetch('/api/passwords', {
+                const response = await fetchApi('api/passwords', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ passwords })
@@ -2219,7 +2446,7 @@
         // ===== 缓存管理 =====
         async function loadCacheForDisplay() {
             try {
-                const response = await fetch('/api/password-cache');
+                const response = await fetchApi('api/password-cache');
                 const data = await response.json();
                 document.getElementById('cacheCountText').textContent = data.count;
                 
@@ -2240,7 +2467,7 @@
             if (!confirm('确定要清空所有缓存吗？')) return;
             
             try {
-                const response = await fetch('/api/password-cache', { method: 'DELETE' });
+                const response = await fetchApi('api/password-cache', { method: 'DELETE' });
                 const data = await response.json();
                 alert('✅ ' + data.message);
                 loadCacheForDisplay();
@@ -2280,7 +2507,7 @@
 
             try {
                 setConcurrentStatus('应用中...', false);
-                const response = await fetch('/api/settings', {
+                const response = await fetchApi('api/settings', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ concurrent_count: concurrentCount })
@@ -2328,7 +2555,7 @@
         // 初始化并发数显示
         async function loadConcurrentSettings() {
             try {
-                const response = await fetch('/api/settings');
+                const response = await fetchApi('api/settings');
                 const data = await response.json();
                 const concurrentCount = data.concurrent_count || 1;
                 lastAppliedConcurrent = concurrentCount;
@@ -2372,7 +2599,7 @@
             }
 
             try {
-                const response = await fetch('/api/settings/timeouts', {
+                const response = await fetchApi('api/settings/timeouts', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -2399,7 +2626,7 @@
         // 初始化超时设置显示
         async function loadTimeoutSettings() {
             try {
-                const response = await fetch('/api/settings/timeouts');
+                const response = await fetchApi('api/settings/timeouts');
                 const data = await response.json();
                 document.getElementById('passwordTimeoutInput').value = data.password_timeout || 15;
                 document.getElementById('extractionTimeoutInput').value = data.extraction_timeout || 300;
@@ -2426,6 +2653,12 @@
             currentPath = activePathForUi;
             currentScanMode = getScanMode();
             document.getElementById('emptyState').style.display = 'none';
+            document.getElementById('subdirSection').style.display = 'none';
+            document.getElementById('fileListSize').textContent = '';
+            archives = [];
+            document.getElementById('subdirList').replaceChildren();
+            scannedExtensions = [];
+            renderExtensionPicker();
             
             // 显示扫描中状态
             document.getElementById('listSection').style.display = 'block';
@@ -2443,7 +2676,7 @@
             // 启动扫描进度轮询
             const progressInterval = setInterval(async () => {
                 try {
-                    const statusResp = await fetch('/api/scan/status');
+                    const statusResp = await fetchApi('api/scan/status');
                     const status = await statusResp.json();
                     if (status.scanning) {
                         const progressEl = document.getElementById('scanProgress');
@@ -2462,20 +2695,16 @@
                 if (scanPaths) {
                     requestBody.paths = scanPaths;
                 }
-                const response = await fetch('/api/scan', {
+                const response = await fetchApi('api/scan', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(requestBody)
                 });
 
-                // 停止进度轮询
-                clearInterval(progressInterval);
-
                 const data = await response.json();
 
-                if (data.error) {
-                    alert('错误: ' + data.error);
-                    return;
+                if (!response.ok || data.error) {
+                    throw new Error(data.error || `扫描失败（HTTP ${response.status}）`);
                 }
 
                 archives = data.archives;
@@ -2486,52 +2715,77 @@
                 renderExtensionPicker();
                 updateStats();
                 
-                // 显示子目录信息（仅在勾选包含子目录时显示）
-                if (include_subdirs && data.subdirs_count > 0) {
-                    document.getElementById('subdirSection').style.display = 'block';
-                    document.getElementById('subdirCountText').textContent = data.subdirs_count;
-                    renderSubdirectories(data.subdirs_with_archives);
-                } else {
-                    document.getElementById('subdirSection').style.display = 'none';
-                }
+                renderSubdirectories(data.folders || [], data.scan_parent, data.folders_truncated);
 
                 updateWorkflowSection();
                 document.getElementById('selectEncryptedBtn').style.display = currentScanMode === 'archives' ? '' : 'none';
             } catch (e) {
-                // 停止进度轮询
+                document.getElementById('archiveList').innerHTML =
+                    `<div class="empty-state"><p>${escapeHtml(e.message)}</p></div>`;
+                updateStats();
+                updateWorkflowSection();
+            } finally {
                 clearInterval(progressInterval);
-                scannedExtensions = [];
-                renderExtensionPicker();
-                alert('扫描失败: ' + e.message);
             }
         }
 
-        function renderSubdirectories(subdirs) {
-            const list = document.getElementById('subdirList');
-            list.innerHTML = '';
+        function scanFolder(path) {
+            clearDirectorySelection();
+            applyScanPath(path, { reloadTree: true });
+            return scanDirectory([path]);
+        }
 
-            Object.entries(subdirs || {}).forEach(([key, value]) => {
-                const entry = typeof value === 'object' && value !== null
-                    ? value
-                    : { name: key, path: `${currentPath}/${key}`, count: value };
-                const item = document.createElement('div');
-                item.className = 'subdir-item';
-                item.onclick = () => {
-                    applyScanPath(entry.path, { persist: true, syncExtract: true });
-                    scanDirectory();
+        function renderSubdirectories(folders, parent, truncated) {
+            const list = document.getElementById('subdirList');
+            list.replaceChildren();
+            list.hidden = folders.length === 0;
+            const parentButton = document.getElementById('scanParentButton');
+            parentButton.hidden = !parent;
+            parentButton.onclick = parent ? () => scanFolder(parent) : null;
+            document.getElementById('subdirCountText').textContent =
+                truncated ? `已显示 ${folders.length} 个，列表已截断` : `${folders.length} 个`;
+            document.getElementById('subdirSection').style.display = folders.length || parent ? 'block' : 'none';
+
+            document.getElementById('folderSelection').style.display = folders.length ? 'flex' : 'none';
+            folders.forEach(entry => {
+                const row = document.createElement('div');
+                row.className = 'folder-row';
+                const check = document.createElement('input');
+                check.type = 'checkbox';
+                check.className = 'checkbox folder-checkbox';
+                check.value = entry.path;
+                check.setAttribute('aria-label', '选择文件夹 ' + entry.name);
+                check.onchange = () => {
+                    if (check.checked) switchWorkflowPanel('rename');
+                    updateStats();
                 };
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.className = 'folder-open';
+                item.title = entry.path;
+                item.onclick = () => scanFolder(entry.path);
 
                 const name = document.createElement('span');
+                name.className = 'folder-name';
                 name.textContent = `📁 ${entry.name}`;
-
-                const badge = document.createElement('span');
-                badge.className = 'badge-count';
-                badge.textContent = entry.count;
-
                 item.appendChild(name);
-                item.appendChild(badge);
-                list.appendChild(item);
+                if (entry.count !== null) {
+                    const details = document.createElement('span');
+                    details.className = 'entry-size';
+                    details.title = `${entry.size.toLocaleString('zh-CN')} 字节`;
+                    details.textContent = `${entry.count} 个匹配文件 · ${formatSize(entry.size)}`;
+                    item.appendChild(details);
+                }
+                row.append(check, item);
+                list.appendChild(row);
             });
+            updateStats();
+        }
+
+        function selectFolders(checked) {
+            document.querySelectorAll('.folder-checkbox').forEach(cb => cb.checked = checked);
+            if (checked) switchWorkflowPanel('rename');
+            updateStats();
         }
 
         function renderArchiveList() {
@@ -2540,20 +2794,26 @@
                 renderExtensionPicker();
             }
 
+            const totalBytes = archives.reduce((sum, archive) => sum + archive.size, 0);
+            const totalSize = document.getElementById('fileListSize');
+            totalSize.textContent = `${archives.length} 项 · 合计 ${formatSize(totalBytes)}`;
+            totalSize.title = `${totalBytes.toLocaleString('zh-CN')} 字节`;
+
             const listHtml = archives.map((archive, idx) => `
                 <div class="archive-item">
                     <input type="checkbox" class="checkbox archive-checkbox" data-index="${idx}" onchange="updateStats()">
                     <div class="archive-info">
-                        <div class="archive-name">${archive.name}</div>
-                        <div class="archive-meta">${archive.path}</div>
-                        <div class="archive-meta">大小: ${formatSize(archive.size)}</div>
+                        <div class="archive-name">${escapeHtml(archive.name)}</div>
+                        <div class="archive-meta" title="${escapeHtml(archive.path)}">${escapeHtml(archive.path)}</div>
                     </div>
-                    ${archive.item_type === 'file' ? '<span class="badge badge-file">📄 文件</span>' : ''}
-                    ${archive.is_archive && !archive.is_multipart ? '<span class="badge" style="background: #e0f2fe; color: #075985;">🗜️ 压缩包</span>' : ''}
-                    ${archive.is_multipart ? `<span class="badge" style="background: #dbeafe; color: #0369a1;">📦 多卷 (${archive.volume_count}卷)</span>` : ''}
-                    ${archive.encrypted === true ? '<span class="badge badge-encrypted">🔐 加密</span>' : 
-                      archive.encrypted === false ? '<span class="badge badge-ok">✓ 无密</span>' : ''}
-                    ${archive.cached ? '<span class="badge" style="background: #c7d2fe; color: #4338ca;">💾 缓存</span>' : ''}
+                    <span class="entry-size" title="${archive.size.toLocaleString('zh-CN')} 字节">${formatSize(archive.size)}</span>
+                    <div class="entry-badges">
+                        ${archive.is_archive && !archive.is_multipart ? '<span class="badge" style="background: #e0f2fe; color: #075985;">压缩包</span>' : ''}
+                        ${archive.is_multipart ? `<span class="badge" style="background: #dbeafe; color: #0369a1;">多卷 (${archive.volume_count}卷)</span>` : ''}
+                        ${archive.encrypted === true ? '<span class="badge badge-encrypted">加密</span>' :
+                          archive.encrypted === false ? '<span class="badge badge-ok">无密</span>' : ''}
+                        ${archive.cached ? '<span class="badge" style="background: #c7d2fe; color: #4338ca;">缓存</span>' : ''}
+                    </div>
                 </div>
             `).join('');
 
@@ -2569,7 +2829,15 @@
             document.getElementById('totalCount').textContent = archives.length;
             document.getElementById('encryptedCount').textContent = currentScanMode === 'all' ? archiveCount : encrypted;
             document.getElementById('multipartCount').textContent = multipart;
-            document.getElementById('selectedCount').textContent = selected;
+            const folderCount = document.querySelectorAll('.folder-checkbox').length;
+            const chosen = document.querySelectorAll('.folder-checkbox:checked').length;
+            const all = document.getElementById('allFolders');
+            all.checked = chosen > 0 && chosen === folderCount;
+            all.indeterminate = chosen > 0 && chosen < folderCount;
+            document.getElementById('folderSummary').textContent = `已选 ${chosen} 个 · 点击名称进入目录`;
+            document.getElementById('selectedCount').textContent = selected + chosen;
+            document.querySelector('#statusGrid .status-card:first-child p').textContent =
+                currentScanMode === 'all' ? '文件' : '压缩包';
             document.querySelector('#statusGrid .status-card:nth-child(2) p').textContent = currentScanMode === 'all' ? '压缩包文件' : '加密文件';
             const extensionSummary = document.getElementById('extensionSelectedSummary');
             if (extensionSummary) {
@@ -2601,51 +2869,21 @@
         }
 
         async function batchRename() {
-            const selectedItems = getSelectedItems();
-            if (selectedItems.length === 0) {
-                alert('请选择至少一个文件');
-                return;
-            }
-
-            const mode = document.getElementById('renameMode').value;
-            const options = {};
-
-            if (mode === 'add') {
-                options.add_text = document.getElementById('renameAddText').value;
-                options.position = document.getElementById('renamePosition').value;
-                if (options.position === 'index') {
-                    options.insert_index = parseInt(document.getElementById('renameInsertIndex').value || '1', 10);
-                }
-            } else {
-                options.find_text = document.getElementById('renameFindText').value;
-                options.replace_text = document.getElementById('renameReplaceText').value;
-                options.replace_scope = document.getElementById('renameReplaceScope').value;
-            }
-
-            if (!confirm(`确定要重命名选中的 ${selectedItems.length} 个文件吗？`)) {
-                return;
-            }
-
+            const plan = readyRename;
+            if (!plan || !confirm(`确认按预览重命名 ${plan.count} 项？未勾选的子文件将保留原名。`)) return;
+            readyRename = null;
+            document.getElementById('renameApply').disabled = true;
             try {
-                const response = await fetch('/api/rename', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        files: selectedItems.map(item => item.path),
-                        mode,
-                        options
-                    })
-                });
-
-                const data = await response.json();
-                if (!response.ok || data.error) {
-                    throw new Error(data.error || '批量重命名失败');
-                }
-
+                const data = await requestRename(plan.payload);
                 alert(`✅ ${data.message}`);
-                await scanDirectory();
+                if (document.getElementById('directoryTreePanel').style.display === 'block') {
+                    clearDirectorySelection();
+                    reloadDirectoryTree();
+                }
+                await scanDirectory(currentScanRoots);
             } catch (e) {
-                alert('批量重命名失败: ' + e.message);
+                alert('批量重命名失败：' + e.message);
+                updateRenamePreview();
             }
         }
 
@@ -2654,7 +2892,7 @@
 
         async function pauseExtraction() {
             try {
-                const response = await fetch('/api/extraction/pause', { method: 'POST' });
+                const response = await fetchApi('api/extraction/pause', { method: 'POST' });
                 const data = await response.json();
                 if (data.success) {
                     isPaused = true;
@@ -2669,7 +2907,7 @@
 
         async function resumeExtraction() {
             try {
-                const response = await fetch('/api/extraction/resume', { method: 'POST' });
+                const response = await fetchApi('api/extraction/resume', { method: 'POST' });
                 const data = await response.json();
                 if (data.success) {
                     isPaused = false;
@@ -2685,12 +2923,12 @@
         async function stopExtraction() {
             if (!confirm('确定要停止解压吗？')) return;
             try {
-                const response = await fetch('/api/extraction/stop', { method: 'POST' });
+                const response = await fetchApi('api/extraction/stop', { method: 'POST' });
                 const data = await response.json();
                 if (data.success) {
                     alert('已停止解压');
                     // 重置状态
-                    await fetch('/api/extraction/reset', { method: 'POST' });
+                    await fetchApi('api/extraction/reset', { method: 'POST' });
                     setTimeout(() => {
                         location.reload();
                     }, 1000);
@@ -2731,7 +2969,7 @@
         async function fetchDebugLogs() {
             if (!debugMode) return;
             try {
-                const response = await fetch('/api/logs');
+                const response = await fetchApi('api/logs');
                 const data = await response.json();
                 const logs = data.logs || '';
                 if (!logs || logs === lastLogSnapshot) return;
@@ -2761,19 +2999,30 @@
             }
         }
 
+        function closeLogs() {
+            document.getElementById('logModal').classList.remove('active');
+            document.getElementById('logSnapshot').textContent = '';
+        }
+
         async function showLogs() {
+            const modal = document.getElementById('logModal');
+            const output = document.getElementById('logSnapshot');
+            output.textContent = '正在读取日志…';
+            modal.classList.add('active');
             try {
-                const response = await fetch('/api/logs');
+                const response = await fetchApi('api/logs');
                 const data = await response.json();
-                const logText = data.logs || '无日志';
-                alert(logText.substring(0, 2000)); // 显示前 2000 字符
+                if (!response.ok) throw new Error(data.error || '请求失败');
+                if (!modal.classList.contains('active')) return;
+                output.textContent = data.logs || '暂无日志';
+                output.scrollTop = output.scrollHeight;
             } catch (e) {
-                alert('获取日志失败: ' + e.message);
+                output.textContent = '获取日志失败：' + e.message;
             }
         }
 
         function downloadLogs() {
-            window.location.href = '/api/logs/download';
+            window.location.href = API_BASE + 'api/logs/download';
         }
 
         // ===== 解压操作 =====
@@ -2789,11 +3038,18 @@
                 return;
             }
 
-            const extractTo = document.getElementById('extractPath').value.trim() || currentPath;
             const autoDeleteSuccess = document.getElementById('autoDeleteSuccess').checked;
             let extractMode = 'to_specified';
             if (document.getElementById('modeCurrent').checked) extractMode = 'to_current';
             else if (document.getElementById('modeSameName').checked) extractMode = 'to_same_name';
+            const extractionRequest = {
+                archives: selected,
+                extract_mode: extractMode,
+                auto_delete_success: autoDeleteSuccess
+            };
+            if (extractMode === 'to_specified') {
+                extractionRequest.extract_to = document.getElementById('extractPath').value.trim() || currentPath;
+            }
 
             resetCompletionState();
             document.getElementById('taskLog').innerHTML = '';
@@ -2803,7 +3059,7 @@
             document.getElementById('currentProgressText').textContent = '等待开始...';
 
             try {
-                await fetch('/api/extraction/reset', { method: 'POST' });
+                await fetchApi('api/extraction/reset', { method: 'POST' });
 
                 document.getElementById('listSection').style.display = 'none';
                 document.getElementById('workflowSection').style.display = 'none';
@@ -2812,15 +3068,10 @@
                 document.getElementById('resumeBtn').style.display = 'none';
                 isPaused = false;
 
-                const response = await fetch('/api/extract', {
+                const response = await fetchApi('api/extract', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ 
-                        archives: selected, 
-                        extract_to: extractTo,
-                        extract_mode: extractMode,
-                        auto_delete_success: autoDeleteSuccess
-                    })
+                    body: JSON.stringify(extractionRequest)
                 });
 
                 const text = await response.text();
@@ -2864,7 +3115,7 @@
             }
 
             while (completed < total) {
-                const response = await fetch('/api/status');
+                const response = await fetchApi('api/status');
                 const status = await response.json();
                 finalStatus = Object.fromEntries(
                     Object.entries(status).filter(([taskId]) => currentTaskIds.includes(taskId))
@@ -2977,7 +3228,7 @@
                 if ('Notification' in window && Notification.permission === 'granted') {
                     new Notification('解压完成', {
                         body: `成功: ${successList.length}个, 失败: ${failList.length}个`,
-                        icon: '/static/icon.png'
+                        icon: document.querySelector('link[rel="icon"]')?.href
                     });
                 }
             } else {
@@ -2991,7 +3242,7 @@
 
         async function deleteSuccessfulArchives(files) {
             try {
-                const response = await fetch('/api/delete-archives', {
+                const response = await fetchApi('api/delete-archives', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ files })
@@ -3019,12 +3270,19 @@
         }
 
         function formatSize(bytes) {
-            if (bytes === 0) return '0 B';
-            const k = 1024;
-            const sizes = ['B', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
+            if (!Number.isFinite(bytes) || bytes < 0) return '—';
+            if (bytes < 1024) return `${bytes} B`;
+            const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+            const unit = Math.min(Math.floor(Math.log2(bytes) / 10), units.length - 1);
+            const size = bytes / 1024 ** unit;
+            return `${size.toLocaleString('zh-CN', { maximumFractionDigits: 2 })} ${units[unit]}`;
         }
+
+        window.addEventListener('keydown', event => {
+            if (event.key !== 'Escape') return;
+            if (document.getElementById('logModal').classList.contains('active')) closeLogs();
+            else if (document.getElementById('settingsModal').classList.contains('active')) closeSettingsModal();
+        });
 
         // 点击模态框外部关闭
         window.onclick = function(event) {
@@ -3039,5 +3297,85 @@
             document.getElementById('scanPath').focus();
         });
     </script>
+    {% if native_fnos %}
+    <script type="module">
+        import { TrimApp } from {{ url_for('static', filename='trim-web-app.js') | tojson }};
+
+        const sdk = new TrimApp();
+        const picker = document.getElementById('pickNasFolder');
+        const folderList = document.getElementById('authorizedNasFolders');
+        const status = document.getElementById('nasFolderStatus');
+        const sidebarGroup = ['myFiles', 'otherShare', 'team', 'favorites'];
+        const stateKey = 'fnos-extractor.folderAuthState';
+
+        function choosePath(path) {
+            folderList.value = path;
+            clearDirectorySelection();
+            applyScanPath(path, {reloadTree: true, syncExtract: false});
+            syncExtractPathToScanPath(true);
+            status.textContent = '已选择目录，可直接扫描。';
+        }
+
+        async function refreshFolders(preferredPaths = []) {
+            const response = await fetchApi('api/nas-folders', {cache: 'no-store'});
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || '无法读取已授权目录');
+            folderList.replaceChildren(new Option('已授权目录', ''));
+            for (const path of result.paths) {
+                folderList.add(new Option(path === DEFAULT_MOUNT_PATH ? '应用文件 / archives' : path, path));
+            }
+            const selectedPath = preferredPaths.find(path => result.paths.includes(path));
+            if (selectedPath) choosePath(selectedPath);
+            return result.paths;
+        }
+
+        picker.addEventListener('click', async () => {
+            status.textContent = '';
+            picker.disabled = true;
+            try {
+                if (sdk.isStandaloneWeb) {
+                    const state = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+                        byte => byte.toString(16).padStart(2, '0')).join('');
+                    sessionStorage.setItem(stateKey, state);
+                    await sdk.openAppAuth('pickSharedFile', {
+                        appName: 'fnos-extractor', sidebarGroup, redirectUri: API_BASE, state
+                    }, {target: '_self'});
+                } else {
+                    const result = await sdk.pickSharedFile({
+                        title: '选择要解压的文件夹', okText: '授权并选择', sidebarGroup, creatable: false
+                    });
+                    if (result?.code === 0 && Array.isArray(result.data)) {
+                        await refreshFolders(result.data);
+                    } else if (result?.msg) {
+                        status.textContent = result.msg;
+                    }
+                }
+            } catch (error) {
+                status.textContent = error.message || '无法打开飞牛目录选择器';
+            } finally {
+                picker.disabled = false;
+            }
+        });
+
+        folderList.addEventListener('change', () => {
+            if (folderList.value) choosePath(folderList.value);
+        });
+
+        window.addEventListener('focus', () => refreshFolders().catch(() => {}));
+        try {
+            const callback = sdk.parseAppAuthCallback(location.href);
+            const expectedState = sessionStorage.getItem(stateKey);
+            if (expectedState && callback?.state === expectedState) {
+                sessionStorage.removeItem(stateKey);
+                history.replaceState(null, '', API_BASE);
+                await refreshFolders(Array.isArray(callback.data) ? callback.data : []);
+            } else {
+                await refreshFolders();
+            }
+        } catch (error) {
+            status.textContent = error.message || '无法读取已授权目录';
+        }
+    </script>
+    {% endif %}
 </body>
 </html>

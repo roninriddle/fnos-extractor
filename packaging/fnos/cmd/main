@@ -1,0 +1,68 @@
+#!/bin/sh
+set -eu
+
+target=${TRIM_APPDEST:?}
+data=${TRIM_PKGVAR:?}
+pid_file="$data/extractor.pid"
+socket="$target/fnos-extractor.sock"
+
+report() {
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"
+    fi
+}
+
+running() {
+    [ -r "$pid_file" ] || return 1
+    read -r pid < "$pid_file" || return 1
+    case "$pid" in ''|*[!0-9]*|0|1) return 1;; esac
+    [ -r "/proc/$pid/cmdline" ] &&
+        tr '\0' '\n' < "/proc/$pid/cmdline" | grep -Fxq "$target/app.py"
+}
+
+case "${1:-}" in
+    start)
+        if running; then exit 0; fi
+        if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info[:2] != (3, 11))'; then
+            report '此安装包需要系统 Python 3.11。'
+            exit 1
+        fi
+        share_paths=${TRIM_DATA_SHARE_PATHS:-}
+        export FNOS_MOUNT_PATH="${share_paths%%:*}"
+        [ -d "$FNOS_MOUNT_PATH" ] || { report '应用共享目录未就绪。'; exit 1; }
+        export FNOS_NATIVE=1 FNOS_GATEWAY_SOCKET="$socket" FNOS_DATA_DIR="$data"
+        export PYTHONPATH="$target/vendor" PYTHONDONTWRITEBYTECODE=1
+        export PATH="$target/bin:/usr/bin:/bin"
+        export TMPDIR="${TRIM_PKGTMP:?}"
+        export APP_TIMEZONE="${TRIM_SYS_TIMEZONE:-Asia/Shanghai}"
+        cd "$target"
+        rm -f -- "$socket"
+        setsid /usr/bin/python3 "$target/app.py" </dev/null >>"$data/startup.log" 2>&1 &
+        printf '%s\n' "$!" > "$pid_file"
+        for attempt in 1 2 3 4 5; do
+            if running && [ -S "$socket" ]; then exit 0; fi
+            sleep 1
+        done
+        report '飞牛批量解压启动失败，请检查应用日志。'
+        exit 1
+        ;;
+    stop)
+        if running; then
+            /bin/kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+            for attempt in 1 2 3 4 5; do
+                if ! running; then break; fi
+                sleep 1
+            done
+            if running; then report '飞牛批量解压尚未停止。'; exit 1; fi
+        fi
+        rm -f -- "$pid_file" "$socket"
+        ;;
+    status)
+        if running && [ -S "$socket" ]; then exit 0; fi
+        exit 3
+        ;;
+    *)
+        report "不支持的应用操作：${1:-}"
+        exit 1
+        ;;
+esac

@@ -1,0 +1,8 @@
+{
+  "api-scope": ["trim.file.sharedAccess", "trim.file.userAcl"],
+  "data-share": {
+    "shares": [
+      { "name": "fnos-extractor/archives" }
+    ]
+  }
+}

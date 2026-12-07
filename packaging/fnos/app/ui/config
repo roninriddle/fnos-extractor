@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "fnos-extractor.Application": {
+      "title": "飞牛批量解压",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "gatewayPrefix": "/app/fnos-extractor",
+      "gatewaySocket": "fnos-extractor.sock",
+      "url": "/app/fnos-extractor/",
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" }
+    }
+  }
+}

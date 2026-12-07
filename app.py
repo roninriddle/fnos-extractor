@@ -5,8 +5,12 @@ FNOS 批量文件处理工具
 版本: 1.3.30
 """
 
-from flask import Flask, render_template, jsonify, request, send_file
+from flask import Flask, render_template, jsonify, request, send_file, g, has_request_context
+from werkzeug.exceptions import NotFound
+from werkzeug.middleware.dispatcher import DispatcherMiddleware
+from werkzeug.serving import make_server
 from functools import wraps
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import os
 import subprocess
@@ -34,6 +38,15 @@ app.config['JSON_AS_ASCII'] = False
 APP_VERSION = '1.3.30'
 APP_RELEASE_TAG = ''
 APP_DISPLAY_VERSION = f"{APP_VERSION}-{APP_RELEASE_TAG}" if APP_RELEASE_TAG else APP_VERSION
+GATEWAY_SOCKET = os.environ.get('FNOS_GATEWAY_SOCKET')
+GATEWAY_PREFIX = '/app/fnos-extractor'
+NATIVE_FNOS = bool(GATEWAY_SOCKET and os.environ.get('FNOS_NATIVE') == '1')
+if NATIVE_FNOS:
+    from fnos_access import AccessUnavailable, FnosAccess
+
+    APP_DISPLAY_VERSION = os.environ.get('TRIM_APPVER') or APP_DISPLAY_VERSION
+
+_worker_access = ContextVar('fnos_worker_access', default=None)
 
 # 配置日志
 logging.basicConfig(level=logging.INFO)
@@ -74,17 +87,70 @@ LOG_FILE_PATH = Path(os.environ.get('FNOS_LOG_FILE', str(DATA_DIR / 'fnos.log'))
 PASSWORD_ENCRYPTION_KEY_FILE = Path(os.environ.get('FNOS_PASSWORD_KEY_FILE', str(DATA_DIR / 'passwords.key')))
 MAX_CONCURRENT_EXTRACTIONS = 32
 
-def _resolve_allowed_path(raw_path, *, must_exist: bool = False, kind: Optional[str] = None) -> str:
+def _nas_access():
+    if has_request_context():
+        if 'nas_access' not in g:
+            g.nas_access = FnosAccess(int(request.headers['X-Trim-Userid']))
+        return g.nas_access
+    return _worker_access.get()
+
+
+def _authorized_roots():
+    access = _nas_access()
+    if access is None:
+        raise APIError('无法确认当前任务的飞牛目录授权', 403, 'FOLDER_ACCESS_DENIED')
+    try:
+        return access.roots
+    except AccessUnavailable as exc:
+        raise APIError(str(exc), 503, 'FOLDER_ACCESS_UNAVAILABLE') from exc
+
+
+def _paths_with_permission(paths, permission):
+    if not NATIVE_FNOS:
+        return set(paths)
+    internal = {path for path in paths if Path(path).is_relative_to(ALLOWED_ROOT)}
+    external = [path for path in paths if path not in internal]
+    if not external:
+        return internal
+    access = _nas_access()
+    if access is None:
+        raise APIError('无法确认当前任务的飞牛目录授权', 403, 'FOLDER_ACCESS_DENIED')
+    try:
+        return internal | access.allowed(external, permission)
+    except AccessUnavailable as exc:
+        raise APIError(str(exc), 503, 'FOLDER_ACCESS_UNAVAILABLE') from exc
+
+
+def _resolve_allowed_path(raw_path, *, must_exist: bool = False, kind: Optional[str] = None,
+                          permission: str = 'readable') -> str:
     """解析并限制路径在 FNOS_MOUNT_PATH 内，阻止 ../、绝对路径越界和符号链接逃逸。"""
     if not isinstance(raw_path, (str, os.PathLike)) or not str(raw_path).strip():
         raise APIError('无效路径', 400, 'INVALID_PATH')
 
     candidate = Path(str(raw_path).strip()).expanduser()
+    if NATIVE_FNOS and candidate.is_relative_to('/workspace'):
+        candidate = ALLOWED_ROOT / candidate.relative_to('/workspace')
     if not candidate.is_absolute():
         candidate = ALLOWED_ROOT / candidate
     try:
+        if NATIVE_FNOS:
+            normalized = Path(os.path.abspath(candidate))
+            if not normalized.is_relative_to(ALLOWED_ROOT) and not any(
+                normalized.is_relative_to(root) for root in _authorized_roots()
+            ):
+                raise APIError('请先通过飞牛授权此目录', 403, 'PATH_OUTSIDE_ROOT')
         resolved = candidate.resolve(strict=must_exist)
-        if os.path.commonpath([str(ALLOWED_ROOT), str(resolved)]) != str(ALLOWED_ROOT):
+        if NATIVE_FNOS:
+            if resolved != normalized:
+                raise APIError('飞牛授权目录不接受符号链接路径', 403, 'FOLDER_ACCESS_DENIED')
+            if not resolved.is_relative_to(ALLOWED_ROOT):
+                anchor = resolved
+                while permission == 'writable' and not anchor.exists():
+                    anchor = anchor.parent
+                if str(anchor) not in _paths_with_permission([str(anchor)], permission):
+                    operation = {'readable': '读取', 'writable': '写入', 'deletable': '删除'}[permission]
+                    raise APIError(f'当前账号对此路径的{operation}权限不足', 403, 'FOLDER_ACCESS_DENIED')
+        elif not resolved.is_relative_to(ALLOWED_ROOT):
             raise APIError('路径超出允许的挂载目录', 403, 'PATH_OUTSIDE_ROOT')
     except ValueError:
         raise APIError('路径超出允许的挂载目录', 403, 'PATH_OUTSIDE_ROOT')
@@ -308,10 +374,6 @@ extraction_control = {
     'pause': False,      # 暂停标志
     'stop': False,       # 停止标志
     'paused_tasks': {}   # 暂停的任务 ID
-}
-extraction_options = {
-    'extract_to_same_name': False,  # 解压到同名文件夹
-    'auto_delete_success': False     # 自动删除成功的压缩包
 }
 extraction_settings = {
     'concurrent_count': 1  # 并发解压文件数量（默认1个）
@@ -662,6 +724,7 @@ def is_archive_encrypted(file_path: str) -> Tuple[bool, Optional[bool]]:
                     ['7z', 't', '-p-', file_path],
                     capture_output=True,
                     text=True,
+                    errors='replace',
                     timeout=timeout_settings.get('detection_7z_timeout', 3)
                 )
                 output = (result.stdout + result.stderr).lower()
@@ -704,6 +767,7 @@ def is_archive_encrypted(file_path: str) -> Tuple[bool, Optional[bool]]:
                 ['unzip', '-t', file_path],
                 capture_output=True,
                 text=True,
+                errors='replace',
                 timeout=timeout_settings.get('detection_zip_timeout', 10)
             )
             output = (result.stdout + result.stderr).lower()
@@ -729,6 +793,7 @@ def is_archive_encrypted(file_path: str) -> Tuple[bool, Optional[bool]]:
                     ['unrar', 'lt', '-p-', file_path],
                     capture_output=True,
                     text=True,
+                    errors='replace',
                     timeout=timeout_settings.get('detection_rar_timeout', 10)
                 )
                 output = (result.stdout + result.stderr).lower()
@@ -748,6 +813,7 @@ def is_archive_encrypted(file_path: str) -> Tuple[bool, Optional[bool]]:
                 ['7z', 'l', '-y', file_path],
                 capture_output=True,
                 text=True,
+                errors='replace',
                 timeout=timeout_settings.get('detection_rar_timeout', 10)
             )
             output = (result.stdout + result.stderr).lower()
@@ -795,30 +861,54 @@ def _validate_archive_member_name(member_name: str) -> Optional[str]:
         return '包含父目录跳转 ..'
     return None
 
-def validate_archive_entries(file_path: str, password: Optional[str] = None) -> Tuple[bool, str]:
+def validate_archive_entries(file_path: str, password: Optional[str] = None,
+                             output_dir: Optional[str] = None) -> Tuple[bool, str]:
     """解压前拒绝路径穿越、绝对路径和链接条目。"""
     file_name = Path(file_path).name.lower()
+    output_parents = set()
+
+    def check_member(name):
+        reason = _validate_archive_member_name(name)
+        if reason or output_dir is None:
+            return reason
+        target = Path(output_dir).joinpath(*PurePosixPath(name.replace('\\', '/')).parts)
+        if target.resolve(strict=False) != target:
+            return '目标路径含有符号链接'
+        while not target.exists() and target != Path(output_dir):
+            target = target.parent
+        if not target.is_dir() and (not target.is_file() or target.stat().st_nlink > 1):
+            return '目标是特殊文件或硬链接'
+        output_parents.add(str(target))
+        return None
+
+    def check_output_permissions():
+        if output_parents - _paths_with_permission(output_parents, 'writable'):
+            return False, '当前账号无权写入部分归档目标'
+        return True, ''
+
     try:
         if file_name.endswith('.zip'):
             with zipfile.ZipFile(file_path) as archive:
                 for info in archive.infolist():
-                    reason = _validate_archive_member_name(info.filename)
+                    reason = check_member(info.filename)
                     unix_mode = (info.external_attr >> 16) & 0xFFFF
                     if stat.S_ISLNK(unix_mode):
                         reason = '包含符号链接'
                     if reason:
                         return False, f'归档包含不安全条目: {info.filename}（{reason}）'
-            return True, ''
+            return check_output_permissions()
 
         if file_name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz')):
             with tarfile.open(file_path, mode='r:*') as archive:
                 for member in archive.getmembers():
-                    reason = _validate_archive_member_name(member.name)
+                    reason = check_member(member.name)
                     if member.issym() or member.islnk():
                         reason = '包含符号链接或硬链接'
+                    if output_dir is not None and not (member.isfile() or member.isdir()):
+                        reason = '包含特殊文件'
                     if reason:
                         return False, f'归档包含不安全条目: {member.name}（{reason}）'
-            return True, ''
+            return check_output_permissions()
 
         if _has_command('7z'):
             cmd = ['7z', 'l', '-slt', file_path]
@@ -834,13 +924,15 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None) -> 
                 if line.startswith('----------'):
                     entries_started = True
                     continue
+                if entries_started and line.startswith(('Symbolic Link = ', 'Hard Link = ')):
+                    return False, '归档包含符号链接或硬链接'
                 if not entries_started or not line.startswith('Path = '):
                     continue
                 member_name = line[7:].strip()
-                reason = _validate_archive_member_name(member_name)
+                reason = check_member(member_name)
                 if reason:
                     return False, f'归档包含不安全条目: {member_name}（{reason}）'
-            return True, ''
+            return check_output_permissions()
 
         return False, '缺少 7z，无法安全检查该归档格式'
     except (zipfile.BadZipFile, tarfile.TarError, OSError, subprocess.TimeoutExpired) as exc:
@@ -861,8 +953,10 @@ def extract_archive(
     """
     try:
         file_path = _resolve_allowed_path(file_path, must_exist=True, kind='file')
-        extract_dir = _resolve_allowed_path(extract_dir)
-        archive_safe, archive_error = validate_archive_entries(file_path, password=password)
+        extract_dir = _resolve_allowed_path(extract_dir, permission='writable')
+        archive_safe, archive_error = validate_archive_entries(
+            file_path, password=password, output_dir=extract_dir if NATIVE_FNOS else None,
+        )
         if not archive_safe:
             logger.warning(f'拒绝不安全归档 {file_path}: {archive_error}')
             return False, archive_error
@@ -1116,6 +1210,8 @@ def _extract_progress_percent(*chunks: str) -> Optional[int]:
 def _ensure_read_write_directory(directory: str, check_existing_tree: bool = False) -> Tuple[bool, str]:
     """确认目录可创建，且当前进程可以实际读取、进入和写入。"""
     try:
+        if NATIVE_FNOS:
+            directory = _resolve_allowed_path(directory, permission='writable')
         os.makedirs(directory, exist_ok=True)
         if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
             return False, (
@@ -1332,35 +1428,27 @@ def _iter_files(root_dir: str, recursive: bool = True):
     高性能文件遍历器（避免 rglob 的高开销）
     自动跳过权限不足或不可访问的目录
     """
-    if not recursive:
-        try:
-            with os.scandir(root_dir) as it:
-                for entry in it:
-                    try:
-                        if entry.is_file(follow_symlinks=False):
-                            yield entry.path
-                    except (OSError, PermissionError):
-                        continue
-        except (OSError, PermissionError) as e:
-            logger.debug(f"扫描目录失败: {root_dir}, {e}")
-        return
-
     stack = [root_dir]
     while stack:
         current_dir = stack.pop()
+        directories = []
+        files = []
         try:
             with os.scandir(current_dir) as it:
                 for entry in it:
                     try:
-                        if entry.is_dir(follow_symlinks=False):
-                            stack.append(entry.path)
+                        if recursive and entry.is_dir(follow_symlinks=False):
+                            directories.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
-                            yield entry.path
+                            files.append(entry.path)
                     except (OSError, PermissionError):
                         continue
         except (OSError, PermissionError) as e:
             logger.debug(f"扫描目录失败: {current_dir}, {e}")
             continue
+        readable = _paths_with_permission(directories + files, 'readable')
+        stack.extend(path for path in directories if path in readable)
+        yield from (path for path in files if path in readable)
 
 def _directory_has_child_directories(path: str) -> bool:
     """判断目录下是否还有可见子目录，用于前端目录树懒加载。"""
@@ -1376,7 +1464,7 @@ def _directory_has_child_directories(path: str) -> bool:
         return False
     return False
 
-def _list_child_directories(root_dir: str, limit: int = 500) -> Tuple[List[Dict[str, object]], bool]:
+def _list_child_directories(root_dir: str, limit: int = 500, *, inspect_children=True) -> Tuple[List[Dict[str, object]], bool]:
     """列出直接子目录。返回 (目录列表, 是否被数量限制截断)。"""
     directories = []
     truncated = False
@@ -1391,9 +1479,9 @@ def _list_child_directories(root_dir: str, limit: int = 500) -> Tuple[List[Dict[
                         'name': entry.name,
                         'path': entry.path,
                         'readable': readable,
-                        'has_children': readable and _directory_has_child_directories(entry.path)
+                        'has_children': inspect_children and readable and _directory_has_child_directories(entry.path)
                     })
-                    if len(directories) >= limit:
+                    if len(directories) > limit:
                         truncated = True
                         break
                 except (OSError, PermissionError):
@@ -1401,8 +1489,10 @@ def _list_child_directories(root_dir: str, limit: int = 500) -> Tuple[List[Dict[
     except (OSError, PermissionError) as e:
         logger.debug(f"列出子目录失败: {root_dir}, {e}")
 
+    readable = _paths_with_permission([item['path'] for item in directories], 'readable')
+    directories = [item for item in directories if item['path'] in readable]
     directories.sort(key=lambda item: str(item['name']).lower())
-    return directories, truncated
+    return directories[:limit], truncated
 
 def _normalize_scan_roots(raw_paths, fallback_path: str, recursive: bool) -> List[str]:
     """清洗扫描根目录；递归扫描时去掉被父目录覆盖的子目录。"""
@@ -1472,22 +1562,41 @@ def _validate_scan_root(root_dir: str) -> Optional[Tuple[str, int]]:
 
     return None
 
-def _merge_subdirectory_stats(scan_roots: List[str], scan_mode: str) -> Dict[str, object]:
-    """合并一个或多个扫描根目录的命中子目录统计。"""
-    merged = {}
-    multi_root = len(scan_roots) > 1
-
+def _scan_folders(scan_roots, file_sizes, recursive):
+    """列出直接子文件夹，复用扫描结果统计各文件夹中的匹配文件。"""
+    folders = {}
+    truncated = False
     for root_dir in scan_roots:
-        for name, count in scan_subdirectories(root_dir, scan_mode=scan_mode).items():
-            path = str(Path(root_dir) / name)
-            key = path if multi_root else name
-            merged[key] = {
-                'name': name,
-                'path': path,
-                'count': count
+        children, limited = _list_child_directories(root_dir, limit=1000, inspect_children=False)
+        truncated |= limited
+        for child in children:
+            if not child['readable']:
+                continue
+            folders[child['path']] = {
+                'name': child['name'],
+                'path': child['path'],
+                'count': 0 if recursive else None,
+                'size': 0 if recursive else None,
             }
+    if recursive:
+        for file, size in file_sizes.items():
+            for parent in Path(file).parents:
+                folder = folders.get(str(parent))
+                if folder is not None:
+                    folder['count'] += 1
+                    folder['size'] += size
+                    break
+    return list(folders.values()), truncated
 
-    return merged
+
+def _scan_parent(root_dir):
+    root = Path(root_dir)
+    roots = (ALLOWED_ROOT,) if root.is_relative_to(ALLOWED_ROOT) else _authorized_roots()
+    parent = str(root.parent)
+    if any(root.parent.is_relative_to(allowed) for allowed in roots):
+        if parent in _paths_with_permission([parent], 'readable'):
+            return parent
+    return None
 
 def _is_archive_file(file_name: str, all_exts: Tuple[str, ...]) -> bool:
     name = file_name.lower()
@@ -1633,9 +1742,11 @@ def scan_subdirectories(root_dir: str, scan_mode: str = 'archives') -> Dict[str,
         return subdir_stats
 
     try:
-        for item in root_path.iterdir():
+        children = [item for item in root_path.iterdir() if item.is_dir() and not item.is_symlink()]
+        readable = _paths_with_permission([str(item) for item in children], 'readable')
+        for item in children:
             try:
-                if item.is_dir():
+                if str(item) in readable:
                     item_count = 0
                     for file_path in _iter_files(str(item), recursive=True):
                         if scan_mode == 'all':
@@ -1727,6 +1838,8 @@ def _delete_archive_files(archive_file: str) -> Tuple[List[str], List[Dict[str, 
 
     for file_path in files_to_delete:
         try:
+            if NATIVE_FNOS:
+                file_path = _resolve_allowed_path(file_path, must_exist=True, kind='file', permission='deletable')
             if not os.path.exists(file_path):
                 failed_files.append({'file': file_path, 'error': '文件不存在'})
                 continue
@@ -1790,8 +1903,11 @@ def _build_password_attempt_message(file_path: str, max_retries: int = 5) -> str
         f'(每个密码{password_timeout}秒短超时，必要时自动改用完整解压)'
     )
 
-def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, extraction_limiter: AdjustableConcurrencyLimiter):
+def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
+                            extraction_limiter: AdjustableConcurrencyLimiter, nas_uid=None,
+                            *, auto_delete_success=False, check_existing_tree=False):
     """处理单个解压任务，支持暂停/继续/停止"""
+    access_token = _worker_access.set(FnosAccess(nas_uid) if NATIVE_FNOS and nas_uid is not None else None)
     try:
         with extraction_lock:
             extraction_status[task_id] = {
@@ -1805,10 +1921,8 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, e
             if _wait_if_paused_or_stopped(task_id, archive_file, '任务已暂停，等待继续...'):
                 return
 
+            archive_file = _resolve_allowed_path(archive_file, must_exist=True, kind='file')
             actual_extract_dir = extract_dir
-            if extraction_options.get('extract_to_same_name', False) and extraction_options.get('extract_mode') != 'to_same_name':
-                base_name = _archive_output_name(archive_file)
-                actual_extract_dir = os.path.join(extract_dir, base_name)
 
             with extraction_lock:
                 extraction_status[task_id] = {
@@ -1819,7 +1933,6 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, e
                     'extract_dir': actual_extract_dir
                 }
 
-            check_existing_tree = extraction_options.get('extract_mode') == 'to_same_name'
             dir_ok, dir_error = _ensure_read_write_directory(
                 actual_extract_dir,
                 check_existing_tree=check_existing_tree
@@ -1884,7 +1997,7 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, e
                             'message': "成功（密码已安全缓存）",
                             'extract_dir': actual_extract_dir
                         }
-                    if extraction_options.get('auto_delete_success', False):
+                    if auto_delete_success:
                         _delete_archive_files(archive_file)
                 else:
                     final_status = 'stopped' if '已停止' in msg else 'failed'
@@ -1921,7 +2034,7 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, e
                             'message': '成功',
                             'extract_dir': actual_extract_dir
                         }
-                    if extraction_options.get('auto_delete_success', False):
+                    if auto_delete_success:
                         _delete_archive_files(archive_file)
                 else:
                     final_status = 'stopped' if '已停止' in msg else 'failed'
@@ -1944,16 +2057,44 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str, e
                 'message': f"错误: {str(e)}"
             }
         logger.exception(f"处理解压任务异常 {archive_file}: {e}")
+    finally:
+        _worker_access.reset(access_token)
 
 # Web 路由
+@app.before_request
+def authorize_gateway_request():
+    """统一网关转发的请求只允许 NAS 管理员访问。"""
+    if not GATEWAY_SOCKET:
+        return
+
+    user_id = request.headers.get('X-Trim-Userid', '')
+    if not re.fullmatch(r'[0-9]+', user_id) or request.headers.get('X-Trim-Isadmin') != 'true':
+        raise APIError('需要飞牛管理员权限', 403, 'ADMIN_REQUIRED')
+
+    if request.method not in {'GET', 'HEAD'} and request.headers.get('X-FNOS-Extractor-Request') != '1':
+        raise APIError('请从飞牛批量解压页面发起操作', 403, 'REQUEST_HEADER_REQUIRED')
+
+
 @app.route('/')
 def index():
     return render_template(
         'index.html',
         app_version=APP_DISPLAY_VERSION,
+        gateway_mode=bool(GATEWAY_SOCKET),
+        native_fnos=NATIVE_FNOS,
         default_mount_path=DEFAULT_MOUNT_PATH,
         default_extract_path=os.path.join(DEFAULT_MOUNT_PATH, 'extracted')
     )
+
+
+@app.route('/api/nas-folders')
+def nas_folders():
+    if not NATIVE_FNOS:
+        raise NotFound()
+    roots = [str(root) for root in _authorized_roots()]
+    readable = _paths_with_permission(roots, 'readable')
+    return jsonify({'paths': [str(ALLOWED_ROOT), *(path for path in roots if path in readable)]})
+
 
 @app.route('/api/directories', methods=['POST'])
 def list_directories():
@@ -1973,11 +2114,10 @@ def list_directories():
 
     directories, truncated = _list_child_directories(root_dir, limit=limit)
     root_path = Path(root_dir)
-    parent_path = None if root_path == ALLOWED_ROOT else str(root_path.parent)
     return jsonify({
         'path': root_dir,
         'name': Path(root_dir).name or root_dir,
-        'parent': parent_path,
+        'parent': _scan_parent(root_dir),
         'directories': directories,
         'total': len(directories),
         'truncated': truncated
@@ -2035,20 +2175,35 @@ def scan_directory():
         logger.error(f"扫描压缩包时出错: {e}")
         return jsonify({'error': f'扫描文件时出错: {str(e)}'}), 500
     
-    try:
-        if include_subdirs:
-            subdir_stats = _merge_subdirectory_stats(scan_roots, scan_mode=scan_mode)
-        else:
-            subdir_stats = {}
-    except Exception as e:
-        logger.error(f"扫描子目录时出错: {e}")
-        subdir_stats = {}
+    file_sizes = {}
+    for file_path in scanned_files:
+        try:
+            info = os.stat(file_path, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                file_sizes[file_path] = info.st_size
+        except OSError as exc:
+            logger.debug(f"无法读取文件大小 {file_path}: {exc}")
+    folders, folders_truncated = _scan_folders(scan_roots, file_sizes, include_subdirs)
+    subdir_stats = {
+        folder['name'] if len(scan_roots) == 1 else folder['path']: {
+            'name': folder['name'], 'path': folder['path'], 'count': folder['count'],
+        }
+        for folder in folders if folder['count']
+    }
+    directory_results = {
+        'scan_roots': scan_roots,
+        'scan_parent': _scan_parent(scan_roots[0]) if len(scan_roots) == 1 else None,
+        'folders': folders,
+        'folders_truncated': folders_truncated,
+        'subdirs_with_archives': subdir_stats,
+        'subdirs_count': len(subdir_stats),
+    }
 
     if scan_mode == 'all':
         all_exts = SUPPORTED_ARCHIVE_EXTENSIONS + MULTIPART_EXTENSIONS
         result = []
         archive_count = 0
-        for file_path in scanned_files:
+        for file_path, size in file_sizes.items():
             try:
                 is_archive = _is_archive_file(file_path, all_exts)
                 if is_archive:
@@ -2057,7 +2212,7 @@ def scan_directory():
                 result.append({
                     'path': file_path,
                     'name': Path(file_path).name,
-                    'size': Path(file_path).stat().st_size,
+                    'size': size,
                     'encrypted': None,
                     'status': 'ready',
                     'cached': file_path in PASSWORD_SUCCESS_CACHE,
@@ -2076,12 +2231,10 @@ def scan_directory():
             'single_count': len(result),
             'archive_count': archive_count,
             'scan_mode': scan_mode,
-            'scan_roots': scan_roots,
-            'subdirs_with_archives': subdir_stats if include_subdirs else {},
-            'subdirs_count': len(subdir_stats) if include_subdirs else 0
+            **directory_results,
         })
 
-    multipart_groups, single_archives = group_multipart_archives(scanned_files)
+    multipart_groups, single_archives = group_multipart_archives(list(file_sizes))
     logger.info(f"发现 {len(multipart_groups)} 个多卷文件组，{len(single_archives)} 个单文件")
 
     single_result = []
@@ -2106,7 +2259,7 @@ def scan_directory():
             single_result.append({
                 'path': archive,
                 'name': Path(archive).name,
-                'size': Path(archive).stat().st_size,
+                'size': file_sizes[archive],
                 'encrypted': is_enc if is_arch else None,
                 'status': 'ready',
                 'cached': archive in PASSWORD_SUCCESS_CACHE,
@@ -2166,9 +2319,7 @@ def scan_directory():
         'single_count': len(single_result),
         'archive_count': len(result),
         'scan_mode': scan_mode,
-        'scan_roots': scan_roots,
-        'subdirs_with_archives': subdir_stats if include_subdirs else {},
-        'subdirs_count': len(subdir_stats) if include_subdirs else 0
+        **directory_results,
     })
 
 @app.route('/api/scan/status', methods=['GET'])
@@ -2186,8 +2337,9 @@ def extract():
             return jsonify({'error': '无效的请求数据'}), 400
 
         archives = data.get('archives', [])
-        extract_base = _resolve_allowed_path(data.get('extract_to', DEFAULT_MOUNT_PATH))
-        extract_mode = data.get('extract_mode', 'to_specified')  # 新增参数: to_current, to_same_name, to_specified
+        extract_mode = data.get('extract_mode', 'to_specified')
+        if extract_mode not in ('to_current', 'to_same_name', 'to_specified'):
+            raise APIError('无效的解压模式')
         extract_to_same_name = data.get('extract_to_same_name', False)
         auto_delete_success = data.get('auto_delete_success', False)
 
@@ -2195,17 +2347,24 @@ def extract():
             return jsonify({'error': '没有选择任何文件'}), 400
         archives = [_resolve_allowed_path(path, must_exist=True, kind='file') for path in archives]
 
-        # 保存提取选项
-        global extraction_options
-        extraction_options['extract_to_same_name'] = extract_to_same_name
-        extraction_options['auto_delete_success'] = auto_delete_success
-        extraction_options['extract_mode'] = extract_mode
-
-        # 仅在确实需要指定目录时检查基目录，避免其他模式误触碰隐藏的 extracted 路径
+        extract_base = None
         if extract_mode == 'to_specified':
+            extract_base = _resolve_allowed_path(data.get('extract_to', DEFAULT_MOUNT_PATH), permission='writable')
+
+        destinations = []
+        for archive in archives:
+            if extract_mode == 'to_same_name':
+                extract_dir = os.path.join(str(Path(archive).parent), _archive_output_name(archive))
+            else:
+                extract_dir = extract_base if extract_mode == 'to_specified' else str(Path(archive).parent)
+                if extract_to_same_name:
+                    extract_dir = os.path.join(extract_dir, _archive_output_name(archive))
+            extract_dir = _resolve_allowed_path(extract_dir, permission='writable')
+            destinations.append((archive, extract_dir))
+
+        if extract_base is not None:
             dir_ok, dir_error = _ensure_read_write_directory(extract_base)
             if not dir_ok:
-                logger.error(f"解压目录读写权限不足 {extract_base}: {dir_error}")
                 return jsonify({'error': dir_error}), 400
 
         with control_lock:
@@ -2213,23 +2372,18 @@ def extract():
 
         tasks = {}
         task_extract_dirs = {}
-        for i, archive in enumerate(archives):
+        nas_uid = _nas_access().uid if NATIVE_FNOS else None
+        for archive, extract_dir in destinations:
             task_id = _next_task_id()
             tasks[task_id] = archive
-
-            # 计算实际解压目录
-            if extract_mode == 'to_current':
-                extract_dir = str(Path(archive).parent)
-            elif extract_mode == 'to_same_name':
-                extract_dir = os.path.join(str(Path(archive).parent), _archive_output_name(archive))
-            else:
-                extract_dir = extract_base
-            extract_dir = _resolve_allowed_path(extract_dir)
             task_extract_dirs[task_id] = extract_dir
-
             thread = threading.Thread(
                 target=process_extraction_task,
-                args=(task_id, archive, extract_dir, extraction_concurrency_limiter)
+                args=(task_id, archive, extract_dir, extraction_concurrency_limiter, nas_uid),
+                kwargs={
+                    'auto_delete_success': auto_delete_success,
+                    'check_existing_tree': extract_mode == 'to_same_name',
+                },
             )
             thread.daemon = True
             thread.start()
@@ -2237,7 +2391,7 @@ def extract():
         logger.info(f"启动解压: {len(archives)} 个文件，extract_mode={extract_mode}, 自动删除={auto_delete_success}")
 
         return jsonify({
-            'extract_dir': extract_base,
+            'extract_dir': extract_base if extract_base is not None else destinations[0][1],
             'task_count': len(tasks),
             'tasks': tasks,
             'extract_dirs': task_extract_dirs,
@@ -2246,6 +2400,8 @@ def extract():
                 'auto_delete_success': auto_delete_success
             }
         })
+    except APIError:
+        raise
     except Exception as e:
         logger.exception(f"启动解压失败: {e}")
         return jsonify({'error': f'启动解压失败: {str(e)}'}), 500
@@ -2412,8 +2568,8 @@ def clear_password_cache():
         pass
     return jsonify({'success': True, 'message': '已清空密码缓存'})
 
-def _build_renamed_filename(path: str, mode: str, options: Dict, index: int, total: int) -> str:
-    base_name, extension = _split_filename_parts(path)
+def _build_renamed_filename(path: str, mode: str, options: Dict, *, folder=False) -> str:
+    base_name, extension = (Path(path).name, '') if folder else _split_filename_parts(path)
 
     if mode == 'add':
         add_text = str(options.get('add_text', ''))
@@ -2455,70 +2611,98 @@ def _build_renamed_filename(path: str, mode: str, options: Dict, index: int, tot
 
     raise APIError('不支持的重命名模式')
 
+def _rename_exclusive(source, target):
+    # fnOS/Linux: do not overwrite a target created after the preview or preflight.
+    if platform.system() == 'Linux':
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), str(target))
+    else:
+        if os.path.lexists(target):
+            raise FileExistsError(str(target))
+        os.rename(source, target)
+
+
+def _rename_plan(data):
+    files, folders = data.get('files', []), data.get('folders', [])
+    mode, options = data.get('mode'), data.get('options', {})
+    if not isinstance(files, list) or not isinstance(folders, list) or not (files or folders):
+        raise APIError('请至少选择一个文件或文件夹')
+    if not isinstance(options, dict) or mode not in ('add', 'replace'):
+        raise APIError('无效的重命名规则')
+
+    protected = {ALLOWED_ROOT}
+    if NATIVE_FNOS and folders:
+        protected.update(_authorized_roots())
+    targets, sources, rows = set(), set(), []
+    for folder, paths in ((True, folders), (False, files)):
+        for raw in paths:
+            if not isinstance(raw, str) or raw != raw.strip():
+                raise APIError('路径无效或包含首尾空格')
+            path = Path(_resolve_allowed_path(raw, must_exist=True,
+                        kind='dir' if folder else 'file', permission='deletable'))
+            if path in protected or (path.is_absolute() and Path(raw).is_absolute() and path != Path(raw)):
+                raise APIError('不能重命名挂载根目录、授权根目录或链接', 403)
+            if path in sources:
+                raise APIError('重复选择了同一项')
+            sources.add(path)
+            name = _build_renamed_filename(str(path), mode, options, folder=folder)
+            if (not name or name != name.strip() or name in ('.', '..') or '/' in name
+                    or '\x00' in name or len(os.fsencode(name)) > 255):
+                raise APIError(f'生成的名称无效或过长：{path.name}')
+            target = path.with_name(name)
+            if target != path:
+                if target in targets or os.path.lexists(target):
+                    raise APIError(f'目标已存在或重名：{name}')
+                _resolve_allowed_path(path.parent, must_exist=True, kind='dir', permission='writable')
+                targets.add(target)
+            rows.append({'old_path': str(path), 'old_name': path.name, 'new_name': name,
+                         'folder': folder, 'changed': target != path})
+
+    # A selected ancestor moves after its children. Show the final, reachable path.
+    moved = {Path(r['old_path']): r['new_name'] for r in rows if r['folder'] and r['changed']}
+    for row in rows:
+        path = Path(row['old_path'])
+        final = path.with_name(row['new_name'])
+        for parent in path.parents:
+            if parent in moved:
+                final = parent.with_name(moved[parent]) / final.relative_to(parent)
+        row['new_path'] = str(final)
+    return rows
+
+
 @app.route('/api/rename', methods=['POST'])
 def rename_files():
-    """批量重命名文件"""
+    """预览和执行使用同一份校验逻辑，每次执行前重新检查。"""
+    completed = []
     try:
         data = request.get_json() or {}
-        files = data.get('files', [])
-        mode = data.get('mode', '')
-        options = data.get('options', {})
-
-        if not isinstance(files, list) or not files:
-            return jsonify({'error': '请至少选择一个文件'}), 400
-
-        if mode not in {'add', 'replace'}:
-            return jsonify({'error': '不支持的重命名模式'}), 400
-
-        rename_plan = []
-        seen_targets = set()
-
-        for index, file_path in enumerate(files):
-            file_path = _resolve_allowed_path(file_path, must_exist=True, kind='file')
-            path = Path(file_path)
-            if not path.exists() or not path.is_file():
-                return jsonify({'error': f'文件不存在或不可用: {file_path}'}), 400
-
-            new_name = _build_renamed_filename(file_path, mode, options, index, len(files))
-            if new_name == path.name:
-                continue
-
-            target_path = str(path.with_name(new_name))
-            target_path = _resolve_allowed_path(target_path)
-            if target_path in seen_targets:
-                return jsonify({'error': f'批量重命名结果冲突: {new_name}'}), 400
-
-            if Path(target_path).exists() and Path(target_path) != path:
-                return jsonify({'error': f'目标文件已存在: {target_path}'}), 400
-
-            seen_targets.add(target_path)
-            rename_plan.append((file_path, target_path))
-
-        if not rename_plan:
-            return jsonify({'success': True, 'message': '没有需要重命名的文件', 'renamed': [], 'count': 0})
-
-        renamed = []
-        for source, target in rename_plan:
-            os.rename(source, target)
-            renamed.append({
-                'old_path': source,
-                'new_path': target,
-                'old_name': Path(source).name,
-                'new_name': Path(target).name
-            })
-            logger.info(f"批量重命名: {source} -> {target}")
-
-        return jsonify({
-            'success': True,
-            'message': f'已重命名 {len(renamed)} 个文件',
-            'renamed': renamed,
-            'count': len(renamed)
-        })
-    except APIError as e:
-        return jsonify({'error': e.message}), e.status_code
-    except Exception as e:
-        logger.exception(f"批量重命名失败: {e}")
-        return jsonify({'error': f'批量重命名失败: {str(e)}'}), 500
+        rows = _rename_plan(data)
+        changes = [row for row in rows if row['changed']]
+        if data.get('preview') is True:
+            return jsonify(success=True, preview=rows, count=len(changes))
+        for row in sorted(changes, key=lambda r: len(Path(r['old_path']).parts), reverse=True):
+            path = Path(row['old_path'])
+            target = path.with_name(row['new_name'])
+            _rename_exclusive(path, target)
+            completed.append((path, target))
+        return jsonify(success=True, message=f'已重命名 {len(changes)} 项',
+                       renamed=changes, count=len(changes))
+    except APIError as exc:
+        return jsonify(error=exc.message), exc.status_code
+    except OSError as exc:
+        failed = []
+        for source, target in reversed(completed):
+            try:
+                _rename_exclusive(target, source)
+            except OSError:
+                failed.append(str(target))
+        message = f'批量重命名失败：{exc}'
+        if failed:
+            message += '。部分项目未能还原，请检查：' + '、'.join(failed)
+        return jsonify(error=message), 409
 
 @app.route('/api/settings/timeouts', methods=['GET'])
 def get_timeout_settings():
@@ -2612,7 +2796,8 @@ def delete_archives():
                     continue
 
                 for target_path in _get_archive_delete_targets(file_path):
-                    target_path = _resolve_allowed_path(target_path, must_exist=True, kind='file')
+                    target_path = _resolve_allowed_path(target_path, must_exist=True, kind='file',
+                                                        permission='deletable')
                     normalized_target = os.path.normpath(target_path)
                     if normalized_target in seen_targets:
                         continue
@@ -2736,4 +2921,14 @@ if __name__ == '__main__':
     
     load_password_dict()
     load_password_cache()
-    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
+    if GATEWAY_SOCKET:
+        gateway_app = DispatcherMiddleware(NotFound(), {GATEWAY_PREFIX: app})
+        # Socket 只允许应用用户、应用组和系统网关进程访问。
+        previous_umask = os.umask(0o117)
+        try:
+            server = make_server(f'unix://{GATEWAY_SOCKET}', 0, gateway_app, threaded=True)
+        finally:
+            os.umask(previous_umask)
+        server.serve_forever()
+    else:
+        app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)

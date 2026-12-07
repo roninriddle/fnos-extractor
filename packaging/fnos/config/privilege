@@ -1,0 +1,5 @@
+{
+  "defaults": { "run-as": "package" },
+  "username": "docker-fnos-extractor",
+  "groupname": "docker-fnos-extractor"
+}
