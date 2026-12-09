@@ -2,7 +2,6 @@
 """
 FNOS 批量文件处理工具
 支持递归扫描、密码检测和 Web 界面
-版本: 1.3.30
 """
 
 from flask import Flask, render_template, jsonify, request, send_file, g, has_request_context
@@ -20,6 +19,7 @@ import re
 import stat
 import tarfile
 import zipfile
+import zlib
 from queue import Queue
 from typing import Dict, List, Tuple, Optional, Set
 import logging
@@ -35,16 +35,20 @@ from cryptography.fernet import Fernet, InvalidToken
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
 
-APP_VERSION = '1.3.30'
-APP_RELEASE_TAG = ''
-APP_DISPLAY_VERSION = f"{APP_VERSION}-{APP_RELEASE_TAG}" if APP_RELEASE_TAG else APP_VERSION
+manifest_path = Path(__file__).resolve().parent / 'packaging/fnos/manifest'
+APP_VERSION = next(line.split('=', 1)[1] for line in manifest_path.read_text(encoding='utf-8').splitlines()
+                   if line.startswith('version='))
+if not re.fullmatch(r'(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)', APP_VERSION):
+    raise RuntimeError('manifest 中的应用版本号无效')
+APP_DISPLAY_VERSION = APP_VERSION
 GATEWAY_SOCKET = os.environ.get('FNOS_GATEWAY_SOCKET')
 GATEWAY_PREFIX = '/app/fnos-extractor'
 NATIVE_FNOS = bool(GATEWAY_SOCKET and os.environ.get('FNOS_NATIVE') == '1')
 if NATIVE_FNOS:
     from fnos_access import AccessUnavailable, FnosAccess
 
-    APP_DISPLAY_VERSION = os.environ.get('TRIM_APPVER') or APP_DISPLAY_VERSION
+    if os.environ.get('TRIM_APPVER') and os.environ['TRIM_APPVER'] != APP_VERSION:
+        raise RuntimeError('飞牛安装版本与应用版本不一致')
 
 _worker_access = ContextVar('fnos_worker_access', default=None)
 
@@ -861,6 +865,14 @@ def _validate_archive_member_name(member_name: str) -> Optional[str]:
         return '包含父目录跳转 ..'
     return None
 
+def _list_7z_archive(file_path: str, password: Optional[str]):
+    cmd = ['7z', 'l', '-slt', file_path, f'-p{password}' if password else '-p-']
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise subprocess.TimeoutExpired('7z l -slt', 30) from None
+
+
 def validate_archive_entries(file_path: str, password: Optional[str] = None,
                              output_dir: Optional[str] = None) -> Tuple[bool, str]:
     """解压前拒绝路径穿越、绝对路径和链接条目。"""
@@ -911,9 +923,7 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None,
             return check_output_permissions()
 
         if _has_command('7z'):
-            cmd = ['7z', 'l', '-slt', file_path]
-            cmd.append(f'-p{password}' if password else '-p-')
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = _list_7z_archive(file_path, password)
             if result.returncode != 0:
                 output = (result.stdout + result.stderr).lower()
                 if 'password' in output or 'encrypted' in output:
@@ -1829,31 +1839,143 @@ def _get_archive_delete_targets(archive_file: str) -> List[str]:
 
     return list(dict.fromkeys(files_to_delete))
 
-def _delete_archive_files(archive_file: str) -> Tuple[List[str], List[Dict[str, str]]]:
-    """按配置删除已成功解压的压缩包，支持多卷。"""
-    deleted_files = []
-    failed_files = []
-    all_exts = SUPPORTED_ARCHIVE_EXTENSIONS + MULTIPART_EXTENSIONS
-    files_to_delete = _get_archive_delete_targets(archive_file)
+def _file_fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    for file_path in files_to_delete:
-        try:
-            if NATIVE_FNOS:
-                file_path = _resolve_allowed_path(file_path, must_exist=True, kind='file', permission='deletable')
-            if not os.path.exists(file_path):
-                failed_files.append({'file': file_path, 'error': '文件不存在'})
-                continue
-            if not _is_archive_file(file_path, all_exts):
-                failed_files.append({'file': file_path, 'error': '不是有效的压缩包文件'})
-                continue
-            os.remove(file_path)
-            deleted_files.append(file_path)
-            logger.info(f"自动删除压缩包: {file_path}")
-        except Exception as e:
-            failed_files.append({'file': file_path, 'error': str(e)})
-            logger.warning(f"自动删除压缩包失败 {file_path}: {e}")
 
-    return deleted_files, failed_files
+def _auto_delete_source_fingerprint(archive_file: str):
+    if not _is_archive_file(archive_file, SUPPORTED_ARCHIVE_EXTENSIONS):
+        raise ValueError('无法确认源文件是受支持的压缩包')
+    if is_multipart_archive(archive_file):
+        # 扫描用的名称分组无法证明哪些卷实际参与了解压。
+        raise ValueError('多卷压缩包需要人工确认卷完整性')
+    info = os.lstat(archive_file)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError('源压缩包不是独立的普通文件')
+    return _file_fingerprint(info)
+
+
+def _verify_extracted_output(archive_file: str, extract_dir: str, password: Optional[str]):
+    """按归档清单校验输出路径和内容，缺少校验依据时保留源包。"""
+    root = Path(extract_dir)
+    verified = {}
+
+    def check_member(name, size=None, crc=None, original=None):
+        if extraction_control['stop']:
+            raise ValueError('任务已停止')
+        if _validate_archive_member_name(name):
+            raise ValueError('归档条目路径无法校验')
+        target = root.joinpath(*PurePosixPath(name.replace('\\', '/')).parts)
+        if target == Path(archive_file) or target.resolve(strict=True) != target:
+            raise ValueError('输出路径与源包重合或含有链接')
+        info = target.lstat()
+        fingerprint = _file_fingerprint(info)
+
+        if size is None:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f'输出目录有误：{name}')
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+                raise ValueError(f'输出文件类型或大小有误：{name}')
+
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as output:
+                if _file_fingerprint(os.fstat(output.fileno())) != fingerprint:
+                    raise ValueError(f'校验期间输出文件已变化：{name}')
+                checksum = 0
+                for chunk in iter(lambda: output.read(1024 * 1024), b''):
+                    if extraction_control['stop']:
+                        raise ValueError('任务已停止')
+                    if original is None:
+                        checksum = zlib.crc32(chunk, checksum)
+                    elif original.read(len(chunk)) != chunk:
+                        raise ValueError(f'输出文件内容有误：{name}')
+                if original is None and checksum != crc:
+                    raise ValueError(f'输出文件校验和有误：{name}')
+        verified[target] = fingerprint
+
+    file_name = Path(archive_file).name.lower()
+    if file_name.endswith('.zip'):
+        with zipfile.ZipFile(archive_file) as archive:
+            for entry in archive.infolist():
+                if entry.is_dir():
+                    check_member(entry.filename)
+                else:
+                    check_member(entry.filename, entry.file_size, entry.CRC)
+    elif file_name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz')):
+        with tarfile.open(archive_file, mode='r|*') as archive:
+            for entry in archive:
+                if entry.isdir():
+                    check_member(entry.name)
+                elif entry.isfile():
+                    with archive.extractfile(entry) as original:
+                        check_member(entry.name, entry.size, original=original)
+                else:
+                    raise ValueError('归档包含无法核验的链接或特殊文件')
+    else:
+        result = _list_7z_archive(archive_file, password)
+        header, separator, entries = result.stdout.partition('\n----------\n')
+        if result.returncode != 0 or not separator:
+            raise ValueError('无法读取用于校验的归档清单')
+        if any(count != '1' for count in re.findall(r'^Volumes = (.+)$', header, re.MULTILINE)):
+            raise ValueError('多卷压缩包需要人工确认卷完整性')
+        for entry in entries.strip('\n').split('\n\n'):
+            fields = {}
+            for line in entry.splitlines():
+                key, delimiter, value = line.partition(' = ')
+                if not delimiter or key in fields:
+                    raise ValueError('无法确认归档条目清单')
+                fields[key] = value
+            if 'Path' not in fields or {'Symbolic Link', 'Hard Link'} & fields.keys():
+                raise ValueError('归档包含无法核验的条目')
+            if fields.get('Folder') == '+' or fields.get('Attributes', '').startswith('D'):
+                check_member(fields['Path'])
+            else:
+                size = fields.get('Size', '')
+                crc = fields.get('CRC') or ('00000000' if size == '0' else '')
+                if not size.isdecimal() or not re.fullmatch(r'[0-9a-fA-F]{8}', crc):
+                    raise ValueError('归档清单缺少文件大小或校验和')
+                check_member(fields['Path'], int(size), int(crc, 16))
+
+    if not verified:
+        raise ValueError('没有可校验的解压输出')
+    for target, fingerprint in verified.items():
+        if target.resolve(strict=True) != target or _file_fingerprint(target.lstat()) != fingerprint:
+            raise ValueError(f'校验期间解压输出已变化：{target}')
+
+
+def _auto_delete_archive(archive_file: str, extract_dir: str, password: Optional[str],
+                         source_fingerprint, snapshot_error: Optional[str], nas_uid):
+    if snapshot_error:
+        return {'status': 'skipped', 'message': snapshot_error}
+    try:
+        if _auto_delete_source_fingerprint(archive_file) != source_fingerprint:
+            raise ValueError('源压缩包已变化')
+        _verify_extracted_output(archive_file, extract_dir, password)
+    except (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, tarfile.TarError,
+            subprocess.TimeoutExpired) as exc:
+        logger.info('保留源压缩包 %s：%s', archive_file, exc)
+        return {'status': 'skipped', 'message': f'校验未通过：{exc}'}
+
+    # 使用新的权限查询，避免沿用解压前缓存的飞牛 ACL。
+    access_token = _worker_access.set(FnosAccess(nas_uid)) if NATIVE_FNOS and nas_uid is not None else None
+    try:
+        resolved = _resolve_allowed_path(archive_file, must_exist=True, kind='file', permission='deletable')
+        with control_lock:
+            if extraction_control['stop']:
+                return {'status': 'skipped', 'message': '任务已停止'}
+            if resolved != archive_file or _auto_delete_source_fingerprint(archive_file) != source_fingerprint:
+                return {'status': 'skipped', 'message': '源压缩包已变化'}
+            os.remove(archive_file)
+    except (APIError, OSError, ValueError, RuntimeError) as exc:
+        logger.warning('自动删除压缩包失败 %s：%s', archive_file, exc)
+        return {'status': 'failed', 'message': str(exc)}
+    finally:
+        if access_token is not None:
+            _worker_access.reset(access_token)
+
+    logger.info('自动删除压缩包：%s', archive_file)
+    return {'status': 'deleted'}
 
 def _update_task_message(task_id: Optional[str], archive_file: str, message: str) -> None:
     """更新进行中任务的提示文案。"""
@@ -1923,6 +2045,13 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
 
             archive_file = _resolve_allowed_path(archive_file, must_exist=True, kind='file')
             actual_extract_dir = extract_dir
+            source_fingerprint = None
+            snapshot_error = None
+            if auto_delete_success is True:
+                try:
+                    source_fingerprint = _auto_delete_source_fingerprint(archive_file)
+                except (OSError, ValueError) as exc:
+                    snapshot_error = f'无法确认源压缩包：{exc}'
 
             with extraction_lock:
                 extraction_status[task_id] = {
@@ -1973,6 +2102,7 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
             if _wait_if_paused_or_stopped(task_id, archive_file, '检测完成，等待继续解压...'):
                 return
 
+            used_pwd = None
             if is_encrypted:
                 password_timeout = timeout_settings.get('password_timeout', 15)
                 _update_task_message(
@@ -1988,66 +2118,38 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
                     timeout_per_password=password_timeout,
                     task_id=task_id
                 )
-                if success:
-                    with extraction_lock:
-                        extraction_status[task_id] = {
-                            'status': 'success',
-                            'file': archive_file,
-                            'progress': 100,
-                            'message': "成功（密码已安全缓存）",
-                            'extract_dir': actual_extract_dir
-                        }
-                    if auto_delete_success:
-                        _delete_archive_files(archive_file)
-                else:
-                    final_status = 'stopped' if '已停止' in msg else 'failed'
-                    current_progress = extraction_status.get(task_id, {}).get('progress', 0)
-                    with extraction_lock:
-                        extraction_status[task_id] = {
-                            'status': final_status,
-                            'file': archive_file,
-                            'progress': current_progress,
-                            'message': msg,
-                            'extract_dir': actual_extract_dir
-                        }
-                    log_prefix = "密码解压失败" if (
-                        _is_password_failure_message(msg) or '所有密码都失败' in msg
-                    ) else "解压失败"
-                    logger.error(f"{log_prefix} {archive_file}: {msg}")
+            else:
+                _update_task_message(task_id, archive_file, '无加密，正在解压...')
+                success, msg = extract_archive(archive_file, actual_extract_dir, task_id=task_id)
+
+            if success:
+                final_status = {
+                    'status': 'success',
+                    'file': archive_file,
+                    'progress': 100,
+                    'message': '成功（密码已安全缓存）' if is_encrypted else '成功',
+                    'extract_dir': actual_extract_dir,
+                }
+                if auto_delete_success is True:
+                    _update_task_message(task_id, archive_file, '解压成功，正在核验自动删除条件...')
+                    final_status['auto_delete'] = _auto_delete_archive(
+                        archive_file, actual_extract_dir, used_pwd, source_fingerprint, snapshot_error, nas_uid
+                    )
+                with extraction_lock:
+                    extraction_status[task_id] = final_status
             else:
                 with extraction_lock:
                     extraction_status[task_id] = {
-                        'status': 'processing',
+                        'status': 'stopped' if '已停止' in msg else 'failed',
                         'file': archive_file,
-                        'progress': 0,
-                        'message': '无加密，正在解压...',
-                        'extract_dir': actual_extract_dir
+                        'progress': extraction_status.get(task_id, {}).get('progress', 0),
+                        'message': msg,
+                        'extract_dir': actual_extract_dir,
                     }
-
-                success, msg = extract_archive(archive_file, actual_extract_dir, task_id=task_id)
-                if success:
-                    with extraction_lock:
-                        extraction_status[task_id] = {
-                            'status': 'success',
-                            'file': archive_file,
-                            'progress': 100,
-                            'message': '成功',
-                            'extract_dir': actual_extract_dir
-                        }
-                    if auto_delete_success:
-                        _delete_archive_files(archive_file)
-                else:
-                    final_status = 'stopped' if '已停止' in msg else 'failed'
-                    current_progress = extraction_status.get(task_id, {}).get('progress', 0)
-                    with extraction_lock:
-                        extraction_status[task_id] = {
-                            'status': final_status,
-                            'file': archive_file,
-                            'progress': current_progress,
-                            'message': msg,
-                            'extract_dir': actual_extract_dir
-                        }
-                    logger.error(f"解压失败 {archive_file}: {msg}")
+                log_prefix = '密码解压失败' if is_encrypted and (
+                    _is_password_failure_message(msg) or '所有密码都失败' in msg
+                ) else '解压失败'
+                logger.error(f"{log_prefix} {archive_file}: {msg}")
     
     except Exception as e:
         with extraction_lock:
@@ -2072,7 +2174,7 @@ def authorize_gateway_request():
         raise APIError('需要飞牛管理员权限', 403, 'ADMIN_REQUIRED')
 
     if request.method not in {'GET', 'HEAD'} and request.headers.get('X-FNOS-Extractor-Request') != '1':
-        raise APIError('请从飞牛批量解压页面发起操作', 403, 'REQUEST_HEADER_REQUIRED')
+        raise APIError('请从批量解压缩页面发起操作', 403, 'REQUEST_HEADER_REQUIRED')
 
 
 @app.route('/')
@@ -2333,7 +2435,7 @@ def extract():
     """开始批量解压"""
     try:
         data = request.get_json()
-        if not data:
+        if not isinstance(data, dict) or not data:
             return jsonify({'error': '无效的请求数据'}), 400
 
         archives = data.get('archives', [])
@@ -2342,6 +2444,8 @@ def extract():
             raise APIError('无效的解压模式')
         extract_to_same_name = data.get('extract_to_same_name', False)
         auto_delete_success = data.get('auto_delete_success', False)
+        if not isinstance(auto_delete_success, bool):
+            raise APIError('auto_delete_success 必须是布尔值')
 
         if not isinstance(archives, list) or not archives:
             return jsonify({'error': '没有选择任何文件'}), 400

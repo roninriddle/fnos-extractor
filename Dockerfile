@@ -29,6 +29,7 @@ RUN apt-get update && apt-get install -y \
 
 # 复制应用文件
 COPY app.py .
+COPY packaging/fnos/manifest packaging/fnos/manifest
 COPY templates/ templates/
 COPY static/ static/
 COPY requirements.txt .

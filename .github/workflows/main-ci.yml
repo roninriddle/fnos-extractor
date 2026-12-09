@@ -27,8 +27,8 @@ jobs:
       - name: Validate Python syntax
         run: python -m py_compile app.py
 
-      - name: Smoke check health endpoint import path
-        run: python -c "import app; print(app.APP_DISPLAY_VERSION)"
+      - name: Run application regression tests
+        run: python -m unittest discover -s tests
 
   docker-build:
     name: Build Docker image

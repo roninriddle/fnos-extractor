@@ -14,6 +14,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check release tag against the FPK version
+        run: |
+          version=$(sed -n 's/^version=//p' packaging/fnos/manifest)
+          [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v2
 

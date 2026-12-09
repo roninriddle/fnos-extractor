@@ -38,7 +38,7 @@
 ### 🎛️ 解压控制
 - **三种模式** - 当前文件夹 / 同名文件夹 / 指定目录
 - **智能并发** - 支持1-32个文件同时解压，运行中调整实时生效
-- **自动删除** - 可选解压成功后自动删除源文件
+- **自动删除** - 仅在明确开启且源包和输出校验通过后删除。多卷包及无法校验的源包会保留，完成窗口逐项显示结果。
 - **流程控制** - 暂停/继续/停止操作
 
 ### ✏️ 批量重命名
@@ -60,7 +60,7 @@
 
 使用支持签名的飞牛官方 `fnpack` 在仓库根目录执行 `./packaging/build-fpk.sh --nosign`，x86 调试包输出到 `dist/`。ARM64 可在构建时设置 `FPK_PLATFORM=arm`。
 
-在飞牛应用中心手动安装 FPK，并用 NAS 管理员账号打开「飞牛批量解压」。点击「选择飞牛目录」，在飞牛选择器里授权已有文件夹，即可扫描和解压。先前授权的文件夹可从「已授权目录」选回。应用文件里的 `fnos-extractor / archives` 也可继续使用。FPK 使用系统 Python 3.11，包内包含应用的 Python 依赖和 7-Zip。
+在飞牛应用中心手动安装 FPK，并用 NAS 管理员账号打开「批量解压缩」。点击「选择飞牛目录」，在飞牛选择器里授权已有文件夹，即可扫描和解压。先前授权的文件夹可从「已授权目录」选回。应用文件里的 `fnos-extractor / archives` 也可继续使用。FPK 使用系统 Python 3.11，包内包含应用的 Python 依赖和 7-Zip。
 
 ### Docker 运行（推荐）
 
@@ -159,8 +159,7 @@ python app.py
 
 ## 📦 版本信息
 
-- **飞牛应用中心调试包** · v1.3.34。支持授权已有目录、文件夹和文件混合重命名及逐项预览。优化非全屏布局，密码本和其他弹窗的操作按钮保持可见。
-- **Docker 正式版本** · v1.3.30。发布镜像请见 [Docker Hub](https://hub.docker.com/r/roninriddle/fnos-extractor)。
+应用版本统一取自 [飞牛 manifest](packaging/fnos/manifest) 的 `version` 字段。GitHub 使用 `vX.Y.Z` 标签，Docker 镜像和飞牛 x86、ARM64 安装包使用 `X.Y.Z`。各渠道的可用版本以 [GitHub Releases](https://github.com/roninriddle/fnos-extractor/releases)、[Docker Hub](https://hub.docker.com/r/roninriddle/fnos-extractor) 和飞牛应用中心的实际发布状态为准。
 
 ---
 

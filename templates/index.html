@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>FNOS 批量文件处理工具</title>
+    <title>{{ "批量解压缩" if native_fnos else "FNOS 批量文件处理工具" }}</title>
     {% if gateway_mode %}
     <link rel="icon" href="{{ url_for('static', filename='images/fnos-extractor.png', v=app_version) }}">
     {% endif %}
@@ -1150,7 +1150,7 @@
     <div class="container">
         <div class="header">
             <div class="version-badge">v{{ app_version }}</div>
-            <h1>{% if native_fnos %}<img alt="" width="36" height="36" style="vertical-align:middle" src="{{ url_for('static', filename='images/fnos-extractor.png', v=app_version) }}">{% else %}📦{% endif %} FNOS 批量文件处理</h1>
+            <h1>{% if native_fnos %}<img alt="" width="36" height="36" style="vertical-align:middle" src="{{ url_for('static', filename='images/fnos-extractor.png', v=app_version) }}"> 批量解压缩{% else %}📦 FNOS 批量文件处理{% endif %}</h1>
             <p>智能扫描 • 批量重命名 • 多卷支持 • 批量解压</p>
         </div>
 
@@ -1347,7 +1347,7 @@
                                     <input type="checkbox" id="autoDeleteSuccess" style="margin-right: 8px; cursor: pointer;">
                                     <span style="color: #333; font-size: 14px;">🗑️ 自动删除成功解压的压缩包</span>
                                 </label>
-                                <small style="color: #999; margin-left: 24px; display: block;">勾选后，成功解压的压缩包将被自动删除（请谨慎使用）</small>
+                                <small style="color: #999; margin-left: 24px; display: block;">解压成功并通过校验后才会删除源包。多卷包及无法校验的源包会保留。</small>
                             </div>
                         </div>
 
@@ -2330,7 +2330,7 @@
         }
         
         function showCompletionModal(completionData) {
-            const { summaryMsg, successFiles, successList, failList, autoDeleteSuccess } = completionData;
+            const { successFiles, successList, failList, autoDeleteSuccess, autoDeleteList = [] } = completionData;
             
             // 构建摘要HTML
             let summaryHtml = '';
@@ -2346,10 +2346,10 @@
                     <div class="summary-list" style="color: #dc3545;">${failList.join('<br>')}</div>
                 </div>`;
             }
-            if (autoDeleteSuccess && successFiles.length > 0) {
+            if (autoDeleteList.length > 0) {
                 summaryHtml += `<div class="summary-section">
-                    <div class="summary-title">🗑️ 已自动删除</div>
-                    <div class="summary-list">成功解压的压缩包已按设置自动删除。</div>
+                    <div class="summary-title">🗑️ 自动删除结果</div>
+                    <div class="summary-list">${autoDeleteList.join('<br>')}</div>
                 </div>`;
             }
             if (!summaryHtml) {
@@ -2361,7 +2361,7 @@
             
             document.getElementById('completionSummary').innerHTML = summaryHtml;
             
-            // 如果没有成功文件或已经自动删除，隐藏手动删除选项
+            // 自动删除的任务直接显示核验结果。
             if (successFiles.length === 0 || autoDeleteSuccess) {
                 document.getElementById('deleteQuestion').style.display = 'none';
                 document.querySelector('#completionModal .modal-footer').innerHTML = 
@@ -3179,9 +3179,10 @@
 
             // 生成成功失败清单
             const successList = [];
-            const successNames = [];
             const failList = [];
             const successFiles = [];
+            const autoDeleteList = [];
+            const autoDeleteSuccess = currentTask.options?.auto_delete_success === true;
             for (const [taskId, taskStatus] of Object.entries(finalStatus)) {
                 const fileName = taskStatus.file.split('/').pop();
                 const extractDir = taskStatus.extract_dir
@@ -3189,11 +3190,22 @@
                     || currentTask.extract_dir
                     || '';
                 if (taskStatus.status === 'success') {
-                    successNames.push(fileName);
                     successList.push(
                         `${escapeHtml(fileName)}<div style="font-size: 12px; color: #666; margin-top: 4px;">实际解压目录：${escapeHtml(extractDir)}</div>`
                     );
                     successFiles.push(taskStatus.file);
+                    if (autoDeleteSuccess) {
+                        const deletion = taskStatus.auto_delete;
+                        let result = '无法确认删除结果';
+                        if (deletion?.status === 'deleted') {
+                            result = '已自动删除';
+                        } else if (deletion?.status === 'skipped') {
+                            result = `已跳过自动删除（${deletion.message}）`;
+                        } else if (deletion?.status === 'failed') {
+                            result = `自动删除失败（${deletion.message}）`;
+                        }
+                        autoDeleteList.push(`${escapeHtml(fileName)}：${escapeHtml(result)}`);
+                    }
                 } else if (taskStatus.status === 'failed' || taskStatus.status === 'error' || taskStatus.status === 'stopped') {
                     failList.push(
                         `${escapeHtml(fileName)} (${escapeHtml(taskStatus.message)})`
@@ -3201,21 +3213,13 @@
                 }
             }
 
-            let summaryMsg = `✅ 解压完成!\n\n`;
-            if (successList.length > 0) {
-                summaryMsg += `✓ 成功 (${successList.length}): ${successNames.join(', ')}\n`;
-            }
-            if (failList.length > 0) {
-                summaryMsg += `\n✗ 失败 (${failList.length}):\n${failList.join('\n')}`;
-            }
-
             // 准备完成数据
             const completionData = {
-                summaryMsg,
                 successFiles,
                 successList,
                 failList,
-                autoDeleteSuccess: Boolean(currentTask && currentTask.options && currentTask.options.auto_delete_success)
+                autoDeleteSuccess,
+                autoDeleteList
             };
             
             // 检查页面是否可见

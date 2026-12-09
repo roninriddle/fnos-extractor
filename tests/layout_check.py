@@ -107,6 +107,33 @@ with sync_playwright() as pw:
         page.evaluate('document.getElementById("debugMode").checked = true; toggleDebugMode()')
         check('debug')
         page.evaluate('closeDebugPanel()')
+
+    deletion_results = {
+        '1': ('deleted.zip', {'status': 'deleted'}),
+        '2': ('kept.zip', {'status': 'skipped', 'message': '校验未通过'}),
+        '3': ('denied.zip', {'status': 'failed', 'message': '权限不足'}),
+        '4': ('unknown.zip', None),
+    }
+    statuses = {}
+    for task_id, (name, deletion) in deletion_results.items():
+        statuses[task_id] = {'status': 'success', 'file': f'/vol1/{name}', 'extract_dir': '/vol1/output'}
+        if deletion is not None:
+            statuses[task_id]['auto_delete'] = deletion
+    page.route('**/api/status', lambda route: route.fulfill(json=statuses))
+    page.evaluate("""async statuses => {
+        currentTask = {
+            task_count: Object.keys(statuses).length,
+            tasks: statuses,
+            options: {auto_delete_success: true}
+        };
+        await monitorProgress();
+    }""", statuses)
+    summary = page.locator('#completionModal.active #completionSummary')
+    summary.wait_for()
+    for message in ('deleted.zip：已自动删除', 'kept.zip：已跳过自动删除（校验未通过）',
+                    'denied.zip：自动删除失败（权限不足）', 'unknown.zip：无法确认删除结果'):
+        assert message in summary.inner_text(), summary.inner_text()
+    assert page.locator('#deleteQuestion').is_hidden()
     browser.close()
     assert not errors, errors
     print('PASS', len(sizes), 'viewport sizes')

@@ -43,7 +43,7 @@ case "${1:-}" in
             if running && [ -S "$socket" ]; then exit 0; fi
             sleep 1
         done
-        report '飞牛批量解压启动失败，请检查应用日志。'
+        report '批量解压缩启动失败，请检查应用日志。'
         exit 1
         ;;
     stop)
@@ -53,7 +53,7 @@ case "${1:-}" in
                 if ! running; then break; fi
                 sleep 1
             done
-            if running; then report '飞牛批量解压尚未停止。'; exit 1; fi
+            if running; then report '批量解压缩尚未停止。'; exit 1; fi
         fi
         rm -f -- "$pid_file" "$socket"
         ;;

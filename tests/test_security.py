@@ -239,6 +239,83 @@ class SecurityTests(unittest.TestCase):
         safe, message = app_module.validate_archive_entries(str(archive_path))
         self.assertTrue(safe, message)
 
+    def test_auto_delete_option_requires_a_boolean_before_queueing(self):
+        source = self.root / 'sample.zip'
+        source.touch()
+        payload = {'archives': [str(source)], 'extract_mode': 'to_current'}
+
+        with patch.object(app_module.threading, 'Thread') as thread:
+            for value in ('false', 'true', 0, 1, None, [], {}):
+                with self.subTest(value=value):
+                    response = self.client.post('/api/extract', json=dict(payload, auto_delete_success=value))
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn('auto_delete_success', response.json['error'])
+                    thread.assert_not_called()
+
+            for options, expected in (({}, False), ({'auto_delete_success': False}, False),
+                                      ({'auto_delete_success': True}, True)):
+                response = self.client.post('/api/extract', json=dict(payload, **options))
+                self.assertEqual(response.status_code, 200)
+                self.assertIs(thread.call_args.kwargs['kwargs']['auto_delete_success'], expected)
+
+    def test_auto_delete_checks_source_and_output_after_extraction(self):
+        for case, expected in (
+            ('verified', 'deleted'),
+            ('missing_output', 'skipped'),
+            ('wrong_contents', 'skipped'),
+            ('source_changed', 'skipped'),
+            ('multipart', 'skipped'),
+            ('delete_denied', 'failed'),
+            ('disabled', None),
+            ('extraction_failed', None),
+        ):
+            with self.subTest(case=case):
+                folder = self.root / case
+                folder.mkdir()
+                source = folder / 'sample.zip'
+                dest = folder / 'output'
+                volume = folder / 'sample.z01'
+                if case == 'multipart':
+                    volume.touch()
+                with zipfile.ZipFile(source, 'w') as archive:
+                    archive.writestr('file.txt', b'expected')
+
+                def extract_fixture(*args, **kwargs):
+                    if case == 'extraction_failed':
+                        return False, '解压失败'
+                    if case != 'missing_output':
+                        content = b'mismatch' if case == 'wrong_contents' else b'expected'
+                        (dest / 'file.txt').write_bytes(content)
+                    if case == 'source_changed':
+                        source.write_bytes(b'a new archive at the same path')
+                    return True, '解压成功'
+
+                remove = app_module.os.remove
+
+                def remove_fixture(path):
+                    if Path(path) == source and case == 'delete_denied':
+                        raise PermissionError('权限不足')
+                    remove(path)
+
+                with (
+                    patch.object(app_module, 'extraction_status', {}),
+                    patch.dict(app_module.extraction_control, stop=False, pause=False),
+                    patch.object(app_module, 'extract_archive', side_effect=extract_fixture),
+                    patch.object(app_module.os, 'remove', side_effect=remove_fixture),
+                ):
+                    app_module.process_extraction_task(
+                        'test', str(source), str(dest), app_module.extraction_concurrency_limiter,
+                        auto_delete_success=case != 'disabled',
+                    )
+                    status = self.client.get('/api/status').json['test']
+                self.assertEqual(status['status'], 'failed' if case == 'extraction_failed' else 'success')
+                self.assertEqual(status.get('auto_delete', {}).get('status'), expected)
+                self.assertEqual(source.exists(), expected != 'deleted')
+                if case == 'multipart':
+                    self.assertTrue(volume.exists())
+                if case == 'delete_denied':
+                    self.assertIn('权限不足', status['auto_delete']['message'])
+
     def test_windows_absolute_zip_path_is_rejected(self):
         archive_path = self.root / 'windows-evil.zip'
         with zipfile.ZipFile(archive_path, 'w') as archive:

@@ -30,7 +30,10 @@ case "$platform" in
 esac
 sed "s/^platform=.*/platform=$platform/" "$repo_dir/packaging/fnos/manifest" > "$stage/manifest"
 source_dir="$stage/app"
-mkdir -p "$source_dir/bin" "$stage/wizard"
+mkdir -p "$source_dir/bin" "$stage/wizard" "$source_dir/packaging/fnos"
+cp "$stage/manifest" "$source_dir/packaging/fnos/manifest"
+version=$(sed -n 's/^version=//p' "$stage/manifest")
+printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 cp "$repo_dir/app.py" "$repo_dir/fnos_access.py" "$source_dir/"
 cp -R "$repo_dir/templates" "$repo_dir/static" "$source_dir/"
 cp "$stage/app/ui/images/icon_64.png" "$stage/ICON.PNG"
@@ -79,7 +82,6 @@ for option do
 done
 # 在临时目录创建包，防止误打入仓库内的本地配置或数据。
 (cd "$stage" && "$fnpack" build "$@")
-version=$(sed -n 's/^version=//p' "$stage/manifest")
 mkdir -p "$repo_dir/dist"
 output="$repo_dir/dist/fnos-extractor_${version}_${platform}${suffix}.fpk"
 cp "$stage/fnos-extractor.fpk" "$output"
