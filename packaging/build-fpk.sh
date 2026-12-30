@@ -34,7 +34,7 @@ mkdir -p "$source_dir/bin" "$stage/wizard" "$source_dir/packaging/fnos"
 cp "$stage/manifest" "$source_dir/packaging/fnos/manifest"
 version=$(sed -n 's/^version=//p' "$stage/manifest")
 printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-cp "$repo_dir/app.py" "$repo_dir/fnos_access.py" "$source_dir/"
+cp "$repo_dir/app.py" "$repo_dir/extraction_guard.py" "$repo_dir/fnos_access.py" "$source_dir/"
 cp -R "$repo_dir/templates" "$repo_dir/static" "$source_dir/"
 cp "$stage/app/ui/images/icon_64.png" "$stage/ICON.PNG"
 cp "$stage/app/ui/images/icon_256.png" "$stage/ICON_256.PNG"

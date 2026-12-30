@@ -40,7 +40,7 @@ def check_packages(version):
                 for text in (manifest, app.extractfile('packaging/fnos/manifest').read().decode()):
                     fields = dict(line.replace(' ', '').split('=', 1) for line in text.splitlines() if '=' in line)
                     assert (fields['version'], fields['platform']) == (version, arch)
-                for name in ('app.py', 'fnos_access.py', 'templates/index.html'):
+                for name in ('app.py', 'extraction_guard.py', 'fnos_access.py', 'templates/index.html'):
                     assert app.extractfile(name).read() == (ROOT / name).read_bytes(), (arch, name)
                 assert app.extractfile('static/images/fnos-extractor.png').read() == icon
     return icon

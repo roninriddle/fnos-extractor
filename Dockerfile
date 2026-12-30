@@ -28,7 +28,7 @@ RUN apt-get update && apt-get install -y \
     && localedef -i en_US -c -f UTF-8 -A /usr/share/locale/locale.alias en_US.UTF-8
 
 # 复制应用文件
-COPY app.py .
+COPY app.py extraction_guard.py ./
 COPY packaging/fnos/manifest packaging/fnos/manifest
 COPY templates/ templates/
 COPY static/ static/

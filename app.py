@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import psutil
 import platform
 from cryptography.fernet import Fernet, InvalidToken
+import extraction_guard as guard
 
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
@@ -51,6 +52,7 @@ if NATIVE_FNOS:
         raise RuntimeError('飞牛安装版本与应用版本不一致')
 
 _worker_access = ContextVar('fnos_worker_access', default=None)
+_worker_batch = ContextVar('extraction_batch', default=None)
 
 # 配置日志
 logging.basicConfig(level=logging.INFO)
@@ -156,6 +158,8 @@ def _resolve_allowed_path(raw_path, *, must_exist: bool = False, kind: Optional[
                     raise APIError(f'当前账号对此路径的{operation}权限不足', 403, 'FOLDER_ACCESS_DENIED')
         elif not resolved.is_relative_to(ALLOWED_ROOT):
             raise APIError('路径超出允许的挂载目录', 403, 'PATH_OUTSIDE_ROOT')
+        elif (kind == 'file' or permission in ('writable', 'deletable')) and resolved != Path(os.path.abspath(candidate)):
+            raise APIError('源文件及写入或删除路径不能含有符号链接', 403, 'FOLDER_ACCESS_DENIED')
     except ValueError:
         raise APIError('路径超出允许的挂载目录', 403, 'PATH_OUTSIDE_ROOT')
     except FileNotFoundError:
@@ -395,6 +399,8 @@ encryption_cache = {}  # {file_path: (mtime, size, is_encrypted)}
 encryption_cache_lock = threading.Lock()  # 保护 encryption_cache 的线程锁
 detecting_files = set()  # 正在检测中的文件集合，避免重复检测
 control_lock = threading.Lock()
+active_batches = set()
+publication_lock = threading.Lock()
 scan_status = {
     'scanning': False,
     'found_count': 0,
@@ -720,120 +726,19 @@ def is_archive_encrypted(file_path: str) -> Tuple[bool, Optional[bool]]:
     try:
         file_name = Path(file_path).name.lower()
         # 支持 7z/zip/rar 以及 tar 系列
-        if file_name.endswith('.7z'):
-            # 使用 7z t 命令测试文件，而不是 l 命令
-            # -p- 表示无密码，如果文件加密则会失败
-            try:
-                result = subprocess.run(
-                    ['7z', 't', '-p-', file_path],
-                    capture_output=True,
-                    text=True,
-                    errors='replace',
-                    timeout=timeout_settings.get('detection_7z_timeout', 3)
-                )
-                output = (result.stdout + result.stderr).lower()
-                stderr_output = result.stderr.lower()
-                
-                logger.debug(f"7z t 命令返回码: {result.returncode}, 文件: {file_path}")
-                
-                # 检查是否有明确的加密标志
-                if ('password' in output or 'encrypted' in output or 
-                    'wrong password' in output or 'can not open encrypted' in output or
-                    'cannot open encrypted' in output or 'enter password' in output):
-                    logger.info(f"7z 文件检测为加密: {file_path}")
-                    return True, True
-                
-                # 返回码为0表示测试成功，文件无加密
-                if result.returncode == 0:
-                    logger.debug(f"7z 文件检测为无加密: {file_path}")
-                    return True, False
-                
-                # 返回码不为0，检查是否是加密相关错误
-                if result.returncode == 2:  # 7z 的加密错误代码
-                    logger.info(f"7z 文件检测为加密 (返回码 2): {file_path}")
-                    return True, True
-                
-                # 其他错误，假设可能加密（谨慎处理）
-                logger.warning(f"7z 测试失败，假设可能加密，返回码 {result.returncode}: {file_path}")
+        if file_name.endswith('.zip'):
+            # Read flags only: testing every member here would inflate it before the budget check.
+            with zipfile.ZipFile(file_path) as archive:
+                return True, any(entry.flag_bits & 1 for entry in archive.infolist())
+        if file_name.endswith(('.7z', '.rar')):
+            key = 'detection_rar_timeout' if file_name.endswith('.rar') else 'detection_7z_timeout'
+            batch = _worker_batch.get()
+            result = guard.run_tool(['7z', 'l', '-slt', '-p-', file_path],
+                                    timeout_settings.get(key, 10), listing=True,
+                                    cancelled=lambda: batch is not None and batch.cancelled.is_set())
+            if result.returncode:
                 return True, True
-                
-            except subprocess.TimeoutExpired:
-                logger.warning(f"7z t 检测超时 (3秒)，假设可能加密: {file_path}")
-                # 超时的文件标记为可能加密，进入密码尝试
-                return True, True
-            except Exception as e:
-                logger.warning(f"7z t 检测异常，假设可能加密: {e}")
-                # 其他异常假设可能加密
-                return True, True
-            
-        elif file_name.endswith('.zip'):
-            result = subprocess.run(
-                ['unzip', '-t', file_path],
-                capture_output=True,
-                text=True,
-                errors='replace',
-                timeout=timeout_settings.get('detection_zip_timeout', 10)
-            )
-            output = (result.stdout + result.stderr).lower()
-            
-            if result.returncode != 0:
-                if 'password' in output or 'encrypted' in output or '[2] cannot find zipfile or read error' in output:
-                    logger.debug(f"ZIP 文件检测为加密: {file_path}")
-                    return True, True
-                logger.debug(f"ZIP 文件可能损坏或无加密: {file_path}")
-                return True, False
-            
-            if 'password' in output or 'encrypted' in output:
-                logger.debug(f"ZIP 文件检测为加密: {file_path}")
-                return True, True
-            
-            logger.debug(f"ZIP 文件检测为无加密: {file_path}")
-            return True, False
-        
-        elif file_name.endswith('.rar'):
-            # 对于 RAR，优先用 unrar，缺失时回退 7z
-            if _has_command('unrar'):
-                result = subprocess.run(
-                    ['unrar', 'lt', '-p-', file_path],
-                    capture_output=True,
-                    text=True,
-                    errors='replace',
-                    timeout=timeout_settings.get('detection_rar_timeout', 10)
-                )
-                output = (result.stdout + result.stderr).lower()
-                if result.returncode != 0:
-                    if 'password' in output or 'encrypted' in output or 'incorrect' in output:
-                        logger.debug(f"RAR 文件检测为加密 (unrar): {file_path}")
-                        return True, True
-                    logger.warning(f"unrar 列出文件失败，返回码 {result.returncode}: {file_path}")
-                    return True, True
-                if 'password' in output or 'encrypted' in output or 'incorrect' in output:
-                    logger.debug(f"RAR 文件检测为加密 (unrar 输出标志): {file_path}")
-                    return True, True
-                logger.debug(f"RAR 文件检测为无加密 (unrar): {file_path}")
-                return True, False
-
-            result = subprocess.run(
-                ['7z', 'l', '-y', file_path],
-                capture_output=True,
-                text=True,
-                errors='replace',
-                timeout=timeout_settings.get('detection_rar_timeout', 10)
-            )
-            output = (result.stdout + result.stderr).lower()
-            
-            if result.returncode != 0:
-                if 'password' in output or 'encrypted' in output:
-                    logger.debug(f"RAR 文件检测为加密 (7z): {file_path}")
-                    return True, True
-            
-            if 'password' in output or 'encrypted' in output or 'lock' in output:
-                logger.debug(f"RAR 文件检测为加密 (7z): {file_path}")
-                return True, True
-            
-            logger.debug(f"RAR 文件检测为无加密 (7z): {file_path}")
-            return True, False
-            
+            return True, 'Encrypted = +' in result.stdout
         elif file_name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz', '.tar.zst')):
             # tar 系列通常不支持加密检测，视为普通压缩包
             logger.debug(f"TAR 文件视为无加密: {file_path}")
@@ -868,7 +773,7 @@ def _validate_archive_member_name(member_name: str) -> Optional[str]:
 def _list_7z_archive(file_path: str, password: Optional[str]):
     cmd = ['7z', 'l', '-slt', file_path, f'-p{password}' if password else '-p-']
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return guard.run_tool(cmd, 30, listing=True, cancelled=_cancelled)
     except subprocess.TimeoutExpired:
         raise subprocess.TimeoutExpired('7z l -slt', 30) from None
 
@@ -879,21 +784,39 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None,
     file_name = Path(file_path).name.lower()
     output_parents = set()
 
-    def check_member(name):
+    count = expanded = 0
+    seen = {}
+
+    def check_member(name, size, directory):
+        nonlocal count, expanded
+        if _cancelled():
+            raise guard.GuardError('已停止')
         reason = _validate_archive_member_name(name)
-        if reason or output_dir is None:
+        if reason:
             return reason
-        target = Path(output_dir).joinpath(*PurePosixPath(name.replace('\\', '/')).parts)
+        path = PurePosixPath(name.replace('\\', '/'))
+        if not path.parts and not directory:
+            return '文件路径为空'
+        count += 1
+        expanded += size if not directory else 0
+        guard.check_budget(count, expanded)
+        guard.reserve(seen, path, directory)
+        if output_dir is None:
+            return None
+        target = Path(output_dir).joinpath(*path.parts)
         if target.resolve(strict=False) != target:
             return '目标路径含有符号链接'
+        if os.path.lexists(target) and not (directory and target.is_dir()):
+            return '目标已存在，拒绝覆盖'
         while not target.exists() and target != Path(output_dir):
             target = target.parent
-        if not target.is_dir() and (not target.is_file() or target.stat().st_nlink > 1):
-            return '目标是特殊文件或硬链接'
+        if not target.is_dir():
+            return '目标目录不可用或含有同名文件'
         output_parents.add(str(target))
         return None
 
     def check_output_permissions():
+        guard.check_budget(count, expanded, output_dir)
         if output_parents - _paths_with_permission(output_parents, 'writable'):
             return False, '当前账号无权写入部分归档目标'
         return True, ''
@@ -902,7 +825,7 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None,
         if file_name.endswith('.zip'):
             with zipfile.ZipFile(file_path) as archive:
                 for info in archive.infolist():
-                    reason = check_member(info.filename)
+                    reason = check_member(info.filename, info.file_size, info.is_dir())
                     unix_mode = (info.external_attr >> 16) & 0xFFFF
                     if stat.S_ISLNK(unix_mode):
                         reason = '包含符号链接'
@@ -912,11 +835,11 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None,
 
         if file_name.endswith(('.tar', '.tar.gz', '.tgz', '.tar.bz2', '.tbz2', '.tar.xz', '.txz')):
             with tarfile.open(file_path, mode='r:*') as archive:
-                for member in archive.getmembers():
-                    reason = check_member(member.name)
+                for member in archive:
+                    reason = check_member(member.name, member.size, member.isdir())
                     if member.issym() or member.islnk():
                         reason = '包含符号链接或硬链接'
-                    if output_dir is not None and not (member.isfile() or member.isdir()):
+                    elif not (member.isfile() or member.isdir()):
                         reason = '包含特殊文件'
                     if reason:
                         return False, f'归档包含不安全条目: {member.name}（{reason}）'
@@ -929,52 +852,92 @@ def validate_archive_entries(file_path: str, password: Optional[str] = None,
                 if 'password' in output or 'encrypted' in output:
                     return False, '密码错误' if password else '需要密码'
                 return False, '无法读取归档条目清单，已拒绝解压'
-            entries_started = False
-            for line in result.stdout.splitlines():
-                if line.startswith('----------'):
-                    entries_started = True
-                    continue
-                if entries_started and line.startswith(('Symbolic Link = ', 'Hard Link = ')):
+            _, separator, entries = result.stdout.partition('\n----------\n')
+            if not separator:
+                return False, '无法确认归档清单'
+            for entry in entries.strip('\n').split('\n\n'):
+                fields = {}
+                for line in entry.splitlines():
+                    key, delimiter, value = line.partition(' = ')
+                    if not delimiter or key in fields:
+                        return False, '无法确认归档条目'
+                    fields[key] = value
+                if {'Symbolic Link', 'Hard Link'} & fields.keys():
                     return False, '归档包含符号链接或硬链接'
-                if not entries_started or not line.startswith('Path = '):
-                    continue
-                member_name = line[7:].strip()
-                reason = check_member(member_name)
+                member_name = fields.get('Path', '')
+                if not member_name and file_name.endswith(('.xz', '.gz', '.bz2', '.lzma', '.zst')):
+                    # Raw compression streams may not carry a file name. The
+                    # staged tree is checked again with the tool's actual name.
+                    member_name = Path(file_path).stem
+                directory = fields.get('Folder') == '+' or fields.get('Attributes', '').startswith('D')
+                size = fields.get('Size', '')
+                if size and not size.isdecimal():
+                    return False, '无效的条目大小'
+                reason = check_member(member_name, int(size or 0), directory)
                 if reason:
                     return False, f'归档包含不安全条目: {member_name}（{reason}）'
             return check_output_permissions()
 
         return False, '缺少 7z，无法安全检查该归档格式'
-    except (zipfile.BadZipFile, tarfile.TarError, OSError, subprocess.TimeoutExpired) as exc:
+    except (zipfile.BadZipFile, tarfile.TarError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return False, f'归档安全检查失败: {str(exc)[:120]}'
 
-def extract_archive(
-    file_path: str,
-    extract_dir: str,
-    password: Optional[str] = None,
-    timeout: Optional[int] = None,
-    task_id: Optional[str] = None,
-    force_7z_zip: bool = False
-) -> Tuple[bool, str]:
-    """
-    解压文件
-    返回: (成功, 消息)
-    timeout: 自定义超时时间，如果为None则使用默认的extraction_timeout设置
-    """
+def _cancelled():
+    batch = _worker_batch.get()
+    return batch.cancelled.is_set() if batch else extraction_control['stop']
+
+
+def _check_publish_access(paths):
+    if not NATIVE_FNOS:
+        return
+    anchors = set()
+    for path in paths:
+        # Recheck the actual files, including names normalized by the archive tool.
+        while not path.exists():
+            path = path.parent
+        anchors.add(str(path))
+    if anchors - _paths_with_permission(anchors, 'writable'):
+        raise guard.GuardError('当前账号无权写入部分归档目标')
+
+
+def extract_archive(file_path, extract_dir, password=None, timeout=None, task_id=None):
+    """Never let an extractor write directly into a user's existing directory."""
+    temp = None
     try:
         file_path = _resolve_allowed_path(file_path, must_exist=True, kind='file')
-        extract_dir = _resolve_allowed_path(extract_dir, permission='writable')
-        archive_safe, archive_error = validate_archive_entries(
-            file_path, password=password, output_dir=extract_dir if NATIVE_FNOS else None,
-        )
-        if not archive_safe:
-            logger.warning(f'拒绝不安全归档 {file_path}: {archive_error}')
-            return False, archive_error
-        actual_timeout = timeout if timeout is not None else timeout_settings.get('extraction_timeout', 300)
-        dir_ok, dir_error = _ensure_read_write_directory(extract_dir)
-        if not dir_ok:
-            return False, dir_error
+        root = _resolve_allowed_path(extract_dir, permission='writable')
+        if _cancelled():
+            return False, '已停止'
+        if not Path(root).is_dir():
+            ok, error = _ensure_read_write_directory(root)
+            if not ok:
+                return False, error
+        ok, error = validate_archive_entries(file_path, password=password, output_dir=root)
+        if not ok:
+            return False, error
+        temp = tempfile.TemporaryDirectory(prefix='.fnos-stage-', dir=root)
+        ok, message = _unpack(file_path, temp.name, password, timeout, task_id)
+        if not ok or _cancelled():
+            return False, '已停止' if _cancelled() else message
+        batch = _worker_batch.get()
+        if batch is None:
+            with publication_lock:
+                guard.publish([(Path(temp.name), Path(root))], _cancelled, _check_publish_access)
+        else:
+            with batch.lock:
+                batch.stages[task_id] = temp
+                temp = None  # The last worker now owns cleanup.
+        return True, '解压成功'
+    except (guard.GuardError, OSError, APIError, RuntimeError) as exc:
+        return False, f'解压未完成，已保留源包：{exc}'
+    finally:
+        if temp is not None:
+            temp.cleanup()
 
+
+def _unpack(file_path, extract_dir, password, timeout, task_id):
+    actual_timeout = timeout if timeout is not None else timeout_settings.get('extraction_timeout', 300)
+    try:
         file_name = Path(file_path).name.lower()
         cmd = []
         prefer_7z_for_password = _contains_non_ascii(password)
@@ -1003,7 +966,7 @@ def extract_archive(
 
         # ZIP格式
         elif file_name.endswith('.zip'):
-            if force_7z_zip or (password and prefer_7z_for_password):
+            if password and prefer_7z_for_password:
                 cmd = ['7z', 'x', '-y', file_path, f'-o{extract_dir}']
                 if password:
                     cmd.append(f'-p{password}')
@@ -1054,95 +1017,22 @@ def extract_archive(
         if uses_7z_progress and '-bsp1' not in cmd:
             cmd.insert(1, '-bsp1')
 
-        # 直接把子进程输出写入临时文件，避免大体积输出填满 PIPE 后卡死，
-        # 导致明明已经解压成功却被误判成“超时/密码失败”。
-        with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode='w+t', encoding='utf-8', errors='ignore') as stdout_buffer, \
-             tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode='w+t', encoding='utf-8', errors='ignore') as stderr_buffer:
-            process = subprocess.Popen(cmd, stdout=stdout_buffer, stderr=stderr_buffer, text=True)
-            start_time = time.time()
-            last_reported_progress = None
+        def report(*chunks):
+            percent = _extract_progress_percent(*chunks)
+            if percent is not None:
+                _update_task_progress(task_id, file_path, percent, f'正在解压... ({percent}%)')
 
-            while True:
-                if process.poll() is not None:
-                    break
-
-                if uses_7z_progress and task_id:
-                    parsed_progress = _extract_progress_percent(
-                        _read_buffer_tail(stdout_buffer),
-                        _read_buffer_tail(stderr_buffer)
-                    )
-                    if parsed_progress is not None and parsed_progress != last_reported_progress:
-                        last_reported_progress = parsed_progress
-                        _update_task_progress(
-                            task_id,
-                            file_path,
-                            parsed_progress,
-                            f'正在解压... ({parsed_progress}%)'
-                        )
-
-                if task_id:
-                    with control_lock:
-                        should_stop = extraction_control['stop']
-                    if should_stop:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait()
-                        logger.warning(f"解压任务收到停止信号: {file_path}")
-                        return False, "已停止"
-
-                if time.time() - start_time > actual_timeout:
-                    # 给刚好到达超时边界的进程一次最终完成机会，
-                    # 避免已经完成的解压被误判成超时。
-                    if process.poll() is not None:
-                        break
-                    try:
-                        process.wait(timeout=0.3)
-                        break
-                    except subprocess.TimeoutExpired:
-                        pass
-                    process.terminate()
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait()
-                    raise subprocess.TimeoutExpired(cmd, actual_timeout)
-
-                time.sleep(0.2)
-
-            stdout_buffer.seek(0)
-            stderr_buffer.seek(0)
-            stdout = stdout_buffer.read()
-            stderr = stderr_buffer.read()
-            result = subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
-
+        result = guard.run_tool(cmd, actual_timeout, cancelled=_cancelled, stage=Path(extract_dir),
+                                progress=report if uses_7z_progress and task_id else None)
         if result.returncode == 0:
             logger.info(f"成功解压: {file_path}")
             return True, "解压成功"
         else:
             error_output = (result.stderr + result.stdout).lower()
 
-            if file_name.endswith('.zip') and cmd[0] == 'unzip' and _is_zip_overlap_warning(result.stderr + result.stdout):
-                logger.warning(
-                    f"unzip 判定 ZIP 存在 overlapped components，改用 7z 重试: {file_path}"
-                )
-                _update_task_message(
-                    task_id,
-                    file_path,
-                    'unzip 触发 zip-bomb 保护，正在改用 7z 重试...'
-                )
-                return extract_archive(
-                    file_path,
-                    extract_dir,
-                    password=password,
-                    timeout=timeout,
-                    task_id=task_id,
-                    force_7z_zip=True
-                )
-            
+            if cmd[0] == 'unzip' and _is_zip_overlap_warning(error_output):
+                return False, 'ZIP 条目重叠，已取消解压并保留源包'
+
             # 检查是否是密码相关错误
             if ('password' in error_output or 'wrong password' in error_output or
                 'incorrect' in error_output or 'encrypted' in error_output or 
@@ -1188,19 +1078,6 @@ def _is_zip_overlap_warning(output: str) -> bool:
     lowered = (output or '').lower()
     return 'overlapped components' in lowered and 'possible zip bomb' in lowered
 
-def _read_buffer_tail(buffer, max_chars: int = 4096) -> str:
-    """读取输出缓冲区尾部，用于解析 7z 实时进度。"""
-    try:
-        buffer.seek(0, os.SEEK_END)
-        current_pos = buffer.tell()
-        seek_pos = max(0, current_pos - max_chars)
-        buffer.seek(seek_pos)
-        tail = buffer.read()
-        buffer.seek(current_pos)
-        return tail or ''
-    except Exception:
-        return ''
-
 def _extract_progress_percent(*chunks: str) -> Optional[int]:
     """从命令输出中提取最新的百分比进度。"""
     matches = []
@@ -1217,11 +1094,10 @@ def _extract_progress_percent(*chunks: str) -> Optional[int]:
     except (TypeError, ValueError):
         return None
 
-def _ensure_read_write_directory(directory: str, check_existing_tree: bool = False) -> Tuple[bool, str]:
+def _ensure_read_write_directory(directory: str) -> Tuple[bool, str]:
     """确认目录可创建，且当前进程可以实际读取、进入和写入。"""
     try:
-        if NATIVE_FNOS:
-            directory = _resolve_allowed_path(directory, permission='writable')
+        directory = _resolve_allowed_path(directory, permission='writable')
         os.makedirs(directory, exist_ok=True)
         if not os.access(directory, os.R_OK | os.W_OK | os.X_OK):
             return False, (
@@ -1244,27 +1120,6 @@ def _ensure_read_write_directory(directory: str, check_existing_tree: bool = Fal
         if probe_path and os.path.exists(probe_path):
             os.remove(probe_path)
 
-        if check_existing_tree:
-            for root, dirs, files in os.walk(directory):
-                if not os.access(root, os.W_OK | os.X_OK):
-                    return False, (
-                        f"同名输出目录中已有不可写目录: {root}。"
-                        f"请删除该同名文件夹、修正权限，或更换解压目录后重试。"
-                    )
-                for name in dirs:
-                    dir_path = os.path.join(root, name)
-                    if not os.access(dir_path, os.W_OK | os.X_OK):
-                        return False, (
-                            f"同名输出目录中已有不可写目录: {dir_path}。"
-                            f"请删除该同名文件夹、修正权限，或更换解压目录后重试。"
-                        )
-                for name in files:
-                    file_path = os.path.join(root, name)
-                    if not os.access(file_path, os.W_OK):
-                        return False, (
-                            f"同名输出目录中已有不可覆盖文件: {file_path}。"
-                            f"请删除该同名文件夹、修正权限，或更换解压目录后重试。"
-                        )
         return True, ''
     except Exception as e:
         logger.warning(f"解压目录读写权限不足 {directory}: {e}")
@@ -1447,6 +1302,8 @@ def _iter_files(root_dir: str, recursive: bool = True):
             with os.scandir(current_dir) as it:
                 for entry in it:
                     try:
+                        if entry.name.startswith('.fnos-stage-'):
+                            continue
                         if recursive and entry.is_dir(follow_symlinks=False):
                             directories.append(entry.path)
                         elif entry.is_file(follow_symlinks=False):
@@ -1466,7 +1323,7 @@ def _directory_has_child_directories(path: str) -> bool:
         with os.scandir(path) as it:
             for entry in it:
                 try:
-                    if entry.is_dir(follow_symlinks=False):
+                    if not entry.name.startswith('.fnos-stage-') and entry.is_dir(follow_symlinks=False):
                         return True
                 except (OSError, PermissionError):
                     continue
@@ -1482,7 +1339,7 @@ def _list_child_directories(root_dir: str, limit: int = 500, *, inspect_children
         with os.scandir(root_dir) as it:
             for entry in it:
                 try:
-                    if not entry.is_dir(follow_symlinks=False):
+                    if entry.name.startswith('.fnos-stage-') or not entry.is_dir(follow_symlinks=False):
                         continue
                     readable = os.access(entry.path, os.R_OK | os.X_OK)
                     directories.append({
@@ -1752,7 +1609,8 @@ def scan_subdirectories(root_dir: str, scan_mode: str = 'archives') -> Dict[str,
         return subdir_stats
 
     try:
-        children = [item for item in root_path.iterdir() if item.is_dir() and not item.is_symlink()]
+        children = [item for item in root_path.iterdir()
+                    if not item.name.startswith('.fnos-stage-') and item.is_dir() and not item.is_symlink()]
         readable = _paths_with_permission([str(item) for item in children], 'readable')
         for item in children:
             try:
@@ -1790,7 +1648,7 @@ def _wait_if_paused_or_stopped(task_id: str, archive_file: str, message: str) ->
     """
     while True:
         with control_lock:
-            should_stop = extraction_control['stop']
+            should_stop = _cancelled()
             is_paused = extraction_control['pause']
 
         if should_stop:
@@ -1861,7 +1719,7 @@ def _verify_extracted_output(archive_file: str, extract_dir: str, password: Opti
     verified = {}
 
     def check_member(name, size=None, crc=None, original=None):
-        if extraction_control['stop']:
+        if _cancelled():
             raise ValueError('任务已停止')
         if _validate_archive_member_name(name):
             raise ValueError('归档条目路径无法校验')
@@ -1884,7 +1742,7 @@ def _verify_extracted_output(archive_file: str, extract_dir: str, password: Opti
                     raise ValueError(f'校验期间输出文件已变化：{name}')
                 checksum = 0
                 for chunk in iter(lambda: output.read(1024 * 1024), b''):
-                    if extraction_control['stop']:
+                    if _cancelled():
                         raise ValueError('任务已停止')
                     if original is None:
                         checksum = zlib.crc32(chunk, checksum)
@@ -1962,7 +1820,7 @@ def _auto_delete_archive(archive_file: str, extract_dir: str, password: Optional
     try:
         resolved = _resolve_allowed_path(archive_file, must_exist=True, kind='file', permission='deletable')
         with control_lock:
-            if extraction_control['stop']:
+            if _cancelled():
                 return {'status': 'skipped', 'message': '任务已停止'}
             if resolved != archive_file or _auto_delete_source_fingerprint(archive_file) != source_fingerprint:
                 return {'status': 'skipped', 'message': '源压缩包已变化'}
@@ -2025,12 +1883,78 @@ def _build_password_attempt_message(file_path: str, max_retries: int = 5) -> str
         f'(每个密码{password_timeout}秒短超时，必要时自动改用完整解压)'
     )
 
+class ExtractionBatch:
+    """Workers leave results private until the last worker can check the whole batch."""
+    def __init__(self, count, nas_uid):
+        self.nas_uid = nas_uid
+        self.count = self.remaining = count
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.stages = {}
+        self.ready = {}
+
+    def finished(self):
+        with self.lock:
+            self.remaining -= 1
+            if self.remaining:
+                return
+        access_token = _worker_access.set(None)
+        try:
+            with publication_lock:
+                self._publish()
+        except Exception as exc:
+            logger.warning('批次未完成，保留未删除的源包：%s', exc)
+            with extraction_lock:
+                for task_id, (status, _) in self.ready.items():
+                    if 'auto_delete' not in status:
+                        status.update(status='stopped' if self.cancelled.is_set() else 'failed',
+                                      progress=0, message='已停止' if self.cancelled.is_set() else str(exc))
+                    extraction_status[task_id] = status
+        finally:
+            _worker_access.reset(access_token)
+            for temp in self.stages.values():
+                try:
+                    temp.cleanup()
+                except OSError:
+                    logger.warning('暂存文件清理失败，请检查目标磁盘')
+            self.ready.clear()
+            with control_lock:
+                active_batches.discard(self)
+
+    def _publish(self):
+        if NATIVE_FNOS and self.nas_uid is not None:
+            _worker_access.set(FnosAccess(self.nas_uid))
+        if self.cancelled.is_set():
+            raise guard.GuardError('已停止')
+        outputs = [(Path(self.stages[task_id].name), Path(status['extract_dir']))
+                   for task_id, (status, _) in self.ready.items()]
+        guard.publish(outputs, self.cancelled.is_set, _check_publish_access)
+        # Release staging links before verifying the link count, checksums and
+        # original source fingerprints. Never delete on partial batch failure.
+        for temp in self.stages.values():
+            temp.cleanup()
+        self.stages.clear()
+        for task_id, (status, deletion) in self.ready.items():
+            if deletion is not None:
+                if self.cancelled.is_set() or len(self.ready) != self.count:
+                    reason = '任务已停止' if self.cancelled.is_set() else '同批有任务失败'
+                    status['auto_delete'] = {'status': 'skipped', 'message': reason}
+                else:
+                    _update_task_message(task_id, status['file'], '正在核验自动删除条件...')
+                    status['auto_delete'] = _auto_delete_archive(*deletion)
+            with extraction_lock:
+                extraction_status[task_id] = status
+
+
 def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
                             extraction_limiter: AdjustableConcurrencyLimiter, nas_uid=None,
-                            *, auto_delete_success=False, check_existing_tree=False):
+                            *, auto_delete_success=False, batch=None):
     """处理单个解压任务，支持暂停/继续/停止"""
-    access_token = _worker_access.set(FnosAccess(nas_uid) if NATIVE_FNOS and nas_uid is not None else None)
+    batch_token = _worker_batch.set(batch)
+    access_token = _worker_access.set(None)
     try:
+        if NATIVE_FNOS and nas_uid is not None:
+            _worker_access.set(FnosAccess(nas_uid))
         with extraction_lock:
             extraction_status[task_id] = {
                 'status': 'queued',
@@ -2062,10 +1986,7 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
                     'extract_dir': actual_extract_dir
                 }
 
-            dir_ok, dir_error = _ensure_read_write_directory(
-                actual_extract_dir,
-                check_existing_tree=check_existing_tree
-            )
+            dir_ok, dir_error = _ensure_read_write_directory(actual_extract_dir)
             if not dir_ok:
                 with extraction_lock:
                     extraction_status[task_id] = {
@@ -2089,6 +2010,9 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
 
             is_archive, is_encrypted = is_archive_encrypted(archive_file)
 
+            if _wait_if_paused_or_stopped(task_id, archive_file, '检测完成，等待继续解压...'):
+                return
+
             if not is_archive:
                 with extraction_lock:
                     extraction_status[task_id] = {
@@ -2097,9 +2021,6 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
                         'message': '不是有效的压缩包',
                         'extract_dir': actual_extract_dir
                     }
-                return
-
-            if _wait_if_paused_or_stopped(task_id, archive_file, '检测完成，等待继续解压...'):
                 return
 
             used_pwd = None
@@ -2130,11 +2051,16 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
                     'message': '成功（密码已安全缓存）' if is_encrypted else '成功',
                     'extract_dir': actual_extract_dir,
                 }
-                if auto_delete_success is True:
+                deletion = ((archive_file, actual_extract_dir, used_pwd, source_fingerprint, snapshot_error, nas_uid)
+                            if auto_delete_success is True else None)
+                if batch is not None:
+                    with batch.lock:
+                        batch.ready[task_id] = (final_status, deletion)
+                    _update_task_message(task_id, archive_file, '暂存完成，等待整批检查重名...')
+                    return
+                if deletion is not None:
                     _update_task_message(task_id, archive_file, '解压成功，正在核验自动删除条件...')
-                    final_status['auto_delete'] = _auto_delete_archive(
-                        archive_file, actual_extract_dir, used_pwd, source_fingerprint, snapshot_error, nas_uid
-                    )
+                    final_status['auto_delete'] = _auto_delete_archive(*deletion)
                 with extraction_lock:
                     extraction_status[task_id] = final_status
             else:
@@ -2160,6 +2086,9 @@ def process_extraction_task(task_id: str, archive_file: str, extract_dir: str,
             }
         logger.exception(f"处理解压任务异常 {archive_file}: {e}")
     finally:
+        if batch is not None:
+            batch.finished()
+        _worker_batch.reset(batch_token)
         _worker_access.reset(access_token)
 
 # Web 路由
@@ -2471,12 +2400,13 @@ def extract():
             if not dir_ok:
                 return jsonify({'error': dir_error}), 400
 
-        with control_lock:
-            extraction_control['stop'] = False
-
         tasks = {}
         task_extract_dirs = {}
         nas_uid = _nas_access().uid if NATIVE_FNOS else None
+        batch = ExtractionBatch(len(destinations), nas_uid)
+        with control_lock:
+            extraction_control['stop'] = False
+            active_batches.add(batch)
         for archive, extract_dir in destinations:
             task_id = _next_task_id()
             tasks[task_id] = archive
@@ -2485,12 +2415,18 @@ def extract():
                 target=process_extraction_task,
                 args=(task_id, archive, extract_dir, extraction_concurrency_limiter, nas_uid),
                 kwargs={
+                    'batch': batch,
                     'auto_delete_success': auto_delete_success,
-                    'check_existing_tree': extract_mode == 'to_same_name',
                 },
             )
             thread.daemon = True
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                batch.cancelled.set()
+                with extraction_lock:
+                    extraction_status[task_id] = {'file': archive, 'status': 'error', 'message': '无法启动工作线程'}
+                batch.finished()
 
         logger.info(f"启动解压: {len(archives)} 个文件，extract_mode={extract_mode}, 自动删除={auto_delete_success}")
 
@@ -2537,18 +2473,23 @@ def stop_extraction():
     """停止解压"""
     with control_lock:
         extraction_control['stop'] = True
+        extraction_control['pause'] = False
+        for batch in active_batches:
+            batch.cancelled.set()
     logger.info("用户停止解压")
-    return jsonify({'success': True, 'message': '已停止解压'})
+    return jsonify({'success': True, 'message': '已请求停止，正在等待任务退出'})
 
 @app.route('/api/extraction/reset', methods=['POST'])
 def reset_extraction():
     """重置解压控制状态"""
     with control_lock:
+        if active_batches:
+            return jsonify({'success': False, 'error': '仍有任务未退出，请稍后重试'}), 409
         extraction_control['pause'] = False
         extraction_control['stop'] = False
         extraction_control['paused_tasks'] = {}
-    with extraction_lock:
-        extraction_status.clear()
+        with extraction_lock:
+            extraction_status.clear()
     logger.info("已重置解压状态")
     return jsonify({'success': True, 'message': '已重置解压状态'})
 

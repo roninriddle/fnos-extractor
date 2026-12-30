@@ -13,6 +13,10 @@ import app as app_module
 
 class SecurityTests(unittest.TestCase):
     def setUp(self):
+        # Some routing tests replace Thread.start, so their batches never drain.
+        batches = patch.object(app_module, 'active_batches', set())
+        batches.start()
+        self.addCleanup(batches.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name).resolve()
         app_module.ALLOWED_ROOT = self.root

@@ -1,5 +1,5 @@
 appname=fnos-extractor
-version=1.4.1
+version=1.4.2
 display_name=批量解压缩
 desc=在 NAS 上扫描并批量解压 ZIP、7z、RAR、TAR 等压缩包。管理员可在应用内选择并授权已有目录，直接解压到 NAS 上。
 platform=x86
@@ -15,4 +15,4 @@ ctl_stop=true
 checkport=false
 disable_authorization_path=false
 micro_app=true
-changelog=更新飞牛应用中心的四张截图，展示共享目录扫描、批量解压设置、源包删除与保留结果，以及文件和文件夹的重命名预览。本次未改变应用功能和权限。
+changelog=批量解压时检查同名文件，遇到冲突保留原包和已有文件。自动删除默认关闭，开启后仅在整批解压成功且逐包校验通过时删除。修复停止后任务可能继续执行及部分共享目录无法写入的问题。新增解压容量、条目数和剩余空间检查。

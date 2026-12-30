@@ -1347,7 +1347,7 @@
                                     <input type="checkbox" id="autoDeleteSuccess" style="margin-right: 8px; cursor: pointer;">
                                     <span style="color: #333; font-size: 14px;">🗑️ 自动删除成功解压的压缩包</span>
                                 </label>
-                                <small style="color: #999; margin-left: 24px; display: block;">解压成功并通过校验后才会删除源包。多卷包及无法校验的源包会保留。</small>
+                                <small style="color: #999; margin-left: 24px; display: block;">不覆盖同名文件。整批成功后逐包校验再删除，多卷或无法校验的源包保留。</small>
                             </div>
                         </div>
 
@@ -2925,14 +2925,8 @@
             try {
                 const response = await fetchApi('api/extraction/stop', { method: 'POST' });
                 const data = await response.json();
-                if (data.success) {
-                    alert('已停止解压');
-                    // 重置状态
-                    await fetchApi('api/extraction/reset', { method: 'POST' });
-                    setTimeout(() => {
-                        location.reload();
-                    }, 1000);
-                }
+                if (!response.ok || !data.success) throw new Error(data.error || '请求失败');
+                document.getElementById('currentProgressText').textContent = data.message;
             } catch (e) {
                 alert('停止失败: ' + e.message);
             }
@@ -3059,7 +3053,8 @@
             document.getElementById('currentProgressText').textContent = '等待开始...';
 
             try {
-                await fetchApi('api/extraction/reset', { method: 'POST' });
+                const reset = await fetchApi('api/extraction/reset', { method: 'POST' });
+                if (!reset.ok) throw new Error((await reset.json()).error || '重置失败');
 
                 document.getElementById('listSection').style.display = 'none';
                 document.getElementById('workflowSection').style.display = 'none';
